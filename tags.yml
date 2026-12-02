@@ -1,0 +1,13 @@
+%YAML:1.0
+---
+nmarkers: 8
+markersize: 3
+maxCorrectionBits: 0
+marker_0: "011110010"
+marker_1: "100010111"
+marker_2: "110100101"
+marker_3: "100001101"
+marker_4: "011001010"
+marker_5: "000110101"
+marker_6: "011111011"
+marker_7: "011001111"
