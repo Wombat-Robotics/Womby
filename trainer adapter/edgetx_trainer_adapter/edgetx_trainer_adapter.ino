@@ -37,9 +37,10 @@
 
 constexpr uint32_t SERIAL_BAUD = 115200;
 
-// Hardware pins (do NOT drive pins 12, 11, or 10 as OUTPUT!)
+// Hardware pins (Ring 1/2 grounded LOW for TRS/TRRS compatibility; NC high-Z)
 constexpr uint8_t PPM_PIN = 13; // PB5 (Breakout Pin 2 -> Tip)
-constexpr uint8_t HIGH_Z_PINS[] = {12, 11, 10};
+constexpr uint8_t GROUNDED_RING_PINS[] = {12, 11}; // Ring 1 & Ring 2 -> GND
+constexpr uint8_t HIGH_Z_PINS[] = {10};            // NC -> high-Z INPUT
 
 // EdgeTX PPM timing parameters
 constexpr uint8_t  NUM_CHANNELS     = 8;
@@ -437,7 +438,13 @@ static void initPpmTimer() {
 }
 
 void setup() {
-    // Keep unused 3.5mm breakout pins strictly high-impedance (no pull-up)
+    // Ground Ring 1 (D12) and Ring 2 (D11) LOW so TRS/TRRS cables act like mono TS
+    for (uint8_t i = 0; i < sizeof(GROUNDED_RING_PINS); ++i) {
+        digitalWrite(GROUNDED_RING_PINS[i], LOW);
+        pinMode(GROUNDED_RING_PINS[i], OUTPUT);
+    }
+
+    // Keep unused NC pin (D10) strictly high-impedance (no pull-up)
     for (uint8_t i = 0; i < sizeof(HIGH_Z_PINS); ++i) {
         pinMode(HIGH_Z_PINS[i], INPUT);
         digitalWrite(HIGH_Z_PINS[i], LOW);
