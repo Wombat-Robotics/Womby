@@ -1,0 +1,631 @@
+{
+  "bundle_run_id": "womby_stage8_model_2246",
+  "exported_at_utc": "2026-12-01T06:35:38.636264+00:00",
+  "source_checkpoint_path": "/home/zigg/Isaac/bots/womby/logs/rsl_rl/womby_combat_selfplay/2026-11-30_00-27-45_stage7_diverse_league_full_dr_v1_diverse_league_full_dr/model_2246.pt",
+  "source_checkpoint_sha256": "9d8034c09f2b00d02d9b3bdecc75209b774997733a31e5e9efbad1ffb4a5f76f",
+  "critic_exported": false,
+  "model_abi": {
+    "export_format": "pt",
+    "tick_hz": 60,
+    "normalization_inside_graph": "single_pass",
+    "critic_exported": false,
+    "inputs": {
+      "obs": {
+        "dtype": "float32",
+        "shape": [
+          "B",
+          29
+        ],
+        "schema": "observation_schema_v1"
+      },
+      "h_in": {
+        "dtype": "float32",
+        "shape": [
+          1,
+          "B",
+          128
+        ],
+        "init": "zeros"
+      },
+      "c_in": {
+        "dtype": "float32",
+        "shape": [
+          1,
+          "B",
+          128
+        ],
+        "init": "zeros"
+      }
+    },
+    "outputs": {
+      "action": {
+        "dtype": "float32",
+        "shape": [
+          "B",
+          3
+        ],
+        "order": [
+          "a_v",
+          "a_w",
+          "a_weapon"
+        ],
+        "bounds": [
+          -1.0,
+          1.0
+        ]
+      },
+      "h_out": {
+        "dtype": "float32",
+        "shape": [
+          1,
+          "B",
+          128
+        ]
+      },
+      "c_out": {
+        "dtype": "float32",
+        "shape": [
+          1,
+          "B",
+          128
+        ]
+      }
+    },
+    "recurrent_reset_triggers": [
+      "startup_or_process_restart",
+      "disarm_stop_and_rearm",
+      "estimator_track_reinitialization"
+    ],
+    "parity_tolerance": {
+      "max_abs_diff_float32": 1e-05
+    }
+  },
+  "action_contract": {
+    "num_actions": 3,
+    "channels": [
+      {
+        "index": 0,
+        "name": "a_v",
+        "range": [
+          -1.0,
+          1.0
+        ],
+        "meaning": "Desired signed forward velocity along weapon nose (+X heading frame)",
+        "downstream": "velocity_controller_to_drive_pwm",
+        "physical_scale": 1.5,
+        "scale_unit": "m/s",
+        "status": "PROVISIONAL"
+      },
+      {
+        "index": 1,
+        "name": "a_w",
+        "range": [
+          -1.0,
+          1.0
+        ],
+        "meaning": "Desired signed horizontal CCW yaw rate (viewed from above)",
+        "downstream": "velocity_controller_to_drive_pwm",
+        "physical_scale": 10.0,
+        "scale_unit": "rad/s",
+        "status": "PROVISIONAL"
+      },
+      {
+        "index": 2,
+        "name": "a_weapon",
+        "range": [
+          -1.0,
+          1.0
+        ],
+        "meaning": "Normalized bidirectional weapon ESC PWM throttle (+1 up-cut, -1 down-cut/reverse)",
+        "downstream": "weapon_pwm_limiter_to_esc_pwm",
+        "esc_mode": "bidirectional_3d",
+        "max_duty_cap": 0.88,
+        "max_slew_rate_per_s": 4.0,
+        "max_design_rpm": 15000.0,
+        "max_design_rad_s": 1570.7963267948967,
+        "status": "PROVISIONAL"
+      }
+    ]
+  },
+  "timing_contract": {
+    "version": "1.0.0",
+    "physics": {
+      "tick_hz": 240,
+      "dt_s": 0.004166666666666667,
+      "presets": {
+        "newton_mjwarp": {
+          "integrator": "implicitfast",
+          "cone": "pyramidal",
+          "num_substeps": 4,
+          "collision_decimation": 1,
+          "solver_hz": 960,
+          "solver_dt_s": 0.0010416666666666667,
+          "nconmax": 96,
+          "njmax": 256,
+          "max_sweep_deg_at_15000_rpm": 93.75
+        },
+        "newton_high_rpm": {
+          "integrator": "rk4",
+          "cone": "elliptic",
+          "num_substeps": 8,
+          "collision_decimation": 1,
+          "solver_hz": 1920,
+          "solver_dt_s": 0.0005208333333333334,
+          "nconmax": 128,
+          "njmax": 320,
+          "max_sweep_deg_at_15000_rpm": 46.875
+        },
+        "newton_kamino": {
+          "num_substeps": 4,
+          "collision_decimation": 1,
+          "solver_hz": 960,
+          "solver_dt_s": 0.0010416666666666667
+        }
+      }
+    },
+    "control_loop": {
+      "decimation": 4,
+      "camera_hz": 60,
+      "estimator_hz": 60,
+      "actor_hz": 60,
+      "velocity_controller_hz": 60,
+      "weapon_limiter_hz": 60,
+      "step_dt_s": 0.016666666666666666
+    },
+    "episode": {
+      "default_length_s": 30.0,
+      "default_rollout_steps": 128
+    },
+    "causal_execution_order": [
+      "acquire_60hz_camera_capture",
+      "deliver_due_packets",
+      "update_or_predict_kalman_estimator",
+      "build_29dim_actor_observation",
+      "step_60hz_lstm_actor",
+      "compute_drive_pwm_and_weapon_pwm",
+      "enforce_safety_gate_and_inversion_polarity_flip",
+      "enqueue_command_delay_and_step_240hz_newton_physics"
+    ]
+  },
+  "observation_schema": {
+    "schema_name": "observation_schema_v1",
+    "schema_version": "1.0.0",
+    "num_observations": 29,
+    "dtype": "float32",
+    "coordinate_frame": "arena_upright_heading",
+    "sha256": "8b9155499b6a34551131276bd1e739ff4e3a6368c8a4797c691a8e396a2f968a",
+    "fields": [
+      {
+        "index": 0,
+        "name": "own_x",
+        "meaning": "Own arena X position",
+        "source": "estimator",
+        "unit": "m",
+        "scale": 0.6096,
+        "clip": [
+          -1.25,
+          1.25
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 1,
+        "name": "own_y",
+        "meaning": "Own arena Y position",
+        "source": "estimator",
+        "unit": "m",
+        "scale": 0.6096,
+        "clip": [
+          -1.25,
+          1.25
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 2,
+        "name": "own_yaw_sin",
+        "meaning": "sin(own_yaw) of weapon-nose horizontal heading",
+        "source": "estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 3,
+        "name": "own_yaw_cos",
+        "meaning": "cos(own_yaw) of weapon-nose horizontal heading",
+        "source": "estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 1.0
+      },
+      {
+        "index": 4,
+        "name": "own_v_forward",
+        "meaning": "Own heading-frame +X velocity (toward weapon nose)",
+        "source": "estimator",
+        "unit": "m/s",
+        "scale": 2.0,
+        "clip": [
+          -2.5,
+          2.5
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 5,
+        "name": "own_v_lateral",
+        "meaning": "Own heading-frame +Y velocity (horizontal-left from above)",
+        "source": "estimator",
+        "unit": "m/s",
+        "scale": 2.0,
+        "clip": [
+          -2.5,
+          2.5
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 6,
+        "name": "own_yaw_rate",
+        "meaning": "Own horizontal CCW yaw rate",
+        "source": "estimator",
+        "unit": "rad/s",
+        "scale": 12.0,
+        "clip": [
+          -3.0,
+          3.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 7,
+        "name": "own_inverted",
+        "meaning": "Orientation flag from dual-sided AprilTag (0.0 upright top tag, 1.0 inverted bottom tag)",
+        "source": "dual_sided_apriltag",
+        "unit": "flag",
+        "scale": 1.0,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 8,
+        "name": "ref_x_body",
+        "meaning": "Target/opponent relative X in own arena-upright heading frame",
+        "source": "estimator",
+        "unit": "m",
+        "scale": 1.2192,
+        "clip": [
+          -1.5,
+          1.5
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 9,
+        "name": "ref_y_body",
+        "meaning": "Target/opponent relative Y in own arena-upright heading frame",
+        "source": "estimator",
+        "unit": "m",
+        "scale": 1.2192,
+        "clip": [
+          -1.5,
+          1.5
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 10,
+        "name": "ref_yaw_sin",
+        "meaning": "sin(ref_yaw - own_yaw) (0.0 when target heading is unavailable)",
+        "source": "estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 11,
+        "name": "ref_yaw_cos",
+        "meaning": "cos(ref_yaw - own_yaw) (1.0 when target heading is unavailable)",
+        "source": "estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 1.0
+      },
+      {
+        "index": 12,
+        "name": "ref_dvx_body",
+        "meaning": "Relative world velocity X rotated into own heading frame",
+        "source": "estimator",
+        "unit": "m/s",
+        "scale": 2.5,
+        "clip": [
+          -3.0,
+          3.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 13,
+        "name": "ref_dvy_body",
+        "meaning": "Relative world velocity Y rotated into own heading frame",
+        "source": "estimator",
+        "unit": "m/s",
+        "scale": 2.5,
+        "clip": [
+          -3.0,
+          3.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 14,
+        "name": "ref_yaw_rate",
+        "meaning": "Target/opponent horizontal yaw rate (0.0 when heading unavailable)",
+        "source": "estimator",
+        "unit": "rad/s",
+        "scale": 12.0,
+        "clip": [
+          -3.0,
+          3.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 15,
+        "name": "prev_v_request",
+        "meaning": "Prior actor normalized forward velocity request (a_v)",
+        "source": "action_history",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 16,
+        "name": "prev_w_request",
+        "meaning": "Prior actor normalized yaw-rate request (a_w)",
+        "source": "action_history",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 17,
+        "name": "prev_weapon_request",
+        "meaning": "Prior actor normalized bidirectional weapon ESC PWM request (a_weapon)",
+        "source": "action_history",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 18,
+        "name": "prev_left_cmd",
+        "meaning": "Prior permitted logical (pre-inversion-flip) left drive PWM command",
+        "source": "safety_drive_interface",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 19,
+        "name": "prev_right_cmd",
+        "meaning": "Prior permitted logical (pre-inversion-flip) right drive PWM command",
+        "source": "safety_drive_interface",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 20,
+        "name": "prev_weapon_cmd",
+        "meaning": "Prior permitted logical (pre-inversion-flip) weapon ESC PWM command",
+        "source": "safety_drive_interface",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          -1.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 21,
+        "name": "own_pos_conf",
+        "meaning": "Own position confidence (0.0 = unavailable)",
+        "source": "tracker_estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 22,
+        "name": "own_yaw_conf",
+        "meaning": "Own heading confidence (0.0 = unavailable)",
+        "source": "tracker_estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 23,
+        "name": "ref_pos_conf",
+        "meaning": "Target/opponent position confidence (0.0 = unavailable)",
+        "source": "tracker_estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 24,
+        "name": "ref_yaw_conf",
+        "meaning": "Target/opponent heading confidence (0.0 = unavailable)",
+        "source": "tracker_estimator",
+        "unit": "unitless",
+        "scale": 1.0,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 25,
+        "name": "own_obs_age",
+        "meaning": "Elapsed time since latest valid own position observation",
+        "source": "estimator",
+        "unit": "s",
+        "scale": 0.5,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 1.0
+      },
+      {
+        "index": 26,
+        "name": "ref_obs_age",
+        "meaning": "Elapsed time since latest valid target/opponent position observation",
+        "source": "estimator",
+        "unit": "s",
+        "scale": 0.5,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 1.0
+      },
+      {
+        "index": 27,
+        "name": "own_valid",
+        "meaning": "Own track usable flag (0.0 invalid/stale, 1.0 valid)",
+        "source": "estimator",
+        "unit": "flag",
+        "scale": 1.0,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 0.0
+      },
+      {
+        "index": 28,
+        "name": "ref_valid",
+        "meaning": "Target/opponent track usable flag (0.0 invalid/stale, 1.0 valid)",
+        "source": "estimator",
+        "unit": "flag",
+        "scale": 1.0,
+        "clip": [
+          0.0,
+          1.0
+        ],
+        "neutral": 0.0
+      }
+    ]
+  },
+  "artifacts": {
+    "womby_actor_jit.pt": {
+      "sha256": "c65e9131e41cfb8a4b699454ac3e599ac15105b8f84423dbbb416022eb589d1b",
+      "bytes": 448130
+    },
+    "womby_actor_state.pt": {
+      "sha256": "2714b36511693b61ab0a0efb0f601dd01b4e8936a83d307a4081d1f6b87a319f",
+      "bytes": 431034
+    },
+    "conformance_vectors.npz": {
+      "sha256": "ff8dc8f1563c417b2697d6317c712d8dda0e3a2e78c94dfb9f7b99142db3d797",
+      "bytes": 144158
+    },
+    "reference_control_cfg.json": {
+      "sha256": "dab57e98c3c21121b1c51ba11ed4494a0ee50e2ca62d79537e5b66ba40fe85d9",
+      "bytes": 2211
+    },
+    "STAGE10_BRINGUP_CHECKLIST.md": {
+      "sha256": "c2e927a7784691e49a51476531054888578d9480047e7aa723605e2bf0a8b81a",
+      "bytes": 2804
+    }
+  },
+  "verification": {
+    "parity": {
+      "num_steps": 120,
+      "batch_size": 4,
+      "reset_steps": [
+        45,
+        90
+      ],
+      "tolerance": 1e-05,
+      "max_abs_diff_rsl_vs_state_pt": 0.0,
+      "max_abs_diff_rsl_vs_jit_pt": 0.0,
+      "max_abs_diff_state_vs_jit_pt": 0.0,
+      "max_abs_diff_h_state_vs_jit": 0.0,
+      "max_abs_diff_c_state_vs_jit": 0.0,
+      "cpu_single_step_latency_ms": 0.0839,
+      "passed": true
+    },
+    "offline_conformance": {
+      "num_steps": 120,
+      "all_finite": true,
+      "weapon_duty_cap_verified": true,
+      "inverted_polarity_flip_verified": true,
+      "stale_track_safe_stop_verified": true,
+      "estop_safe_stop_verified": true,
+      "all_conformance_checks_passed": true
+    }
+  },
+  "environment": {
+    "torch_version": "2.11.0+cu130",
+    "numpy_version": "2.5.5",
+    "rsl_rl_version": "5.5.1"
+  }
+}
