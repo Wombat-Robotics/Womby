@@ -1,0 +1,75 @@
+{
+  "timing_hz": 60,
+  "dt_s": 0.016666666666666666,
+  "kalman_estimator": {
+    "process_pos_var_rate": 0.0025,
+    "process_vel_var_rate": 20.0,
+    "process_yaw_var_rate": 0.02,
+    "process_yaw_rate_var_rate": 400.0,
+    "meas_pos_std_m": 0.004,
+    "meas_yaw_std_rad": 0.026179938779914945,
+    "init_pos_var": 0.01,
+    "init_vel_var": 2.0,
+    "init_yaw_var": 0.05,
+    "init_yaw_rate_var": 10.0,
+    "max_stale_age_s": 0.25,
+    "max_pos_jump_m": 0.6,
+    "inversion_debounce_frames": 2,
+    "max_predict_horizon_s": 0.25,
+    "vel_decay_tau_s": 0.35
+  },
+  "velocity_controller": {
+    "v_max_m_s": 1.5,
+    "w_max_rad_s": 10.0,
+    "k_ff_v": 0.45,
+    "k_p_v": 0.3,
+    "k_i_v": 0.6,
+    "int_v_limit": 0.4,
+    "k_ff_w": 0.045,
+    "k_p_w": 0.025,
+    "k_i_w": 0.05,
+    "int_w_limit": 0.4
+  },
+  "weapon_pwm_limiter": {
+    "max_duty_cap": 0.88,
+    "max_slew_rate_per_s": 4.0
+  },
+  "inversion_and_polarity": {
+    "source": "dual_sided_apriltag",
+    "obs_index": 7,
+    "upright_value": 0.0,
+    "inverted_value": 1.0,
+    "tumble_debounce": {
+      "description": "When |roll| crosses ~90 deg mid-air, AprilTag lock drops (own_valid = 0). Hold the previous orientation polarity until valid top/bottom tag lock persists across consecutive frames to prevent ESC reversal chatter.",
+      "min_consecutive_valid_frames": 2
+    },
+    "logical_to_physical_pwm_mapping": {
+      "upright": {
+        "phys_left_pwm": "+logical_left_pwm",
+        "phys_right_pwm": "+logical_right_pwm",
+        "phys_weapon_pwm": "+logical_weapon_pwm",
+        "upcut_weapon_joint_omega_sign": -1
+      },
+      "inverted": {
+        "phys_left_pwm": "-logical_right_pwm",
+        "phys_right_pwm": "-logical_left_pwm",
+        "phys_weapon_pwm": "-logical_weapon_pwm",
+        "upcut_weapon_joint_omega_sign": 1
+      }
+    }
+  },
+  "safety_stop_semantics": {
+    "triggers": [
+      "own_track_invalid_or_stale",
+      "non_finite_observation_or_action",
+      "external_estop_or_watchdog_timeout",
+      "startup_before_readiness_checks"
+    ],
+    "safe_state": {
+      "logical_left_pwm": 0.0,
+      "logical_right_pwm": 0.0,
+      "logical_weapon_pwm": 0.0,
+      "reset_velocity_integrators": true
+    }
+  }
+}
