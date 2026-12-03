@@ -10,7 +10,9 @@ Usage:
     dets = [Det(cx, cy, theta_rad, conf), ...]   # from YOLO
     tag_xy = (x, y) or None                      # mean ArUco center, if seen
     state = tracker.update(dets, tag_xy, time.perf_counter())
-    # state["us"] / state["enemy"] -> (x, y, theta, missed_frames) or None
+    # state["us"] / state["enemy"] -> TrackState or None
+    # vx/vy are Kalman-filtered pixel velocities in pixels per second.
+    # yaw_rate is the smoothed heading change in radians per second.
 """
 import math
 from dataclasses import dataclass
@@ -35,6 +37,7 @@ MAX_MISSED_US = 120
 FLIP_FRAMES = 4          # a 180-degree heading flip must persist this long
 HEADING_ALPHA = 0.3      # heading smoothing (0..1, higher = more responsive)
 TAG_HEADING_ALPHA = 0.5  # tag heading smoothing (tag is reliable, so respond fast)
+ORIENTATION_DEBOUNCE_FRAMES = 2
 
 
 @dataclass
@@ -45,6 +48,17 @@ class Det:
     conf: float
 
 
+@dataclass(frozen=True)
+class TrackState:
+    x: float
+    y: float
+    theta: float
+    missed: int
+    vx: float
+    vy: float
+    yaw_rate: float
+
+
 class Track:
     def __init__(self, x, y, theta=None, hits=1):
         self.s = np.array([x, y, 0.0, 0.0])           # [x, y, vx, vy]
@@ -53,6 +67,8 @@ class Track:
         self.hits = hits
         self.missed = 0
         self.flips = 0
+        self.yaw_rate = 0.0
+        self._last_heading = theta
 
     @property
     def pos(self):
@@ -62,10 +78,12 @@ class Track:
     def theta(self):
         return 0.0 if self.h is None else math.atan2(self.h[1], self.h[0])
 
-    def set_heading(self, theta):
+    def set_heading(self, theta, dt=None):
         """Authoritative heading from the tag: no flip logic, snap if opposite."""
         v = np.array([math.cos(theta), math.sin(theta)])
         self.flips = 0
+        if dt is not None:
+            self._update_yaw_rate(theta, dt)
         if self.h is None or float(v @ self.h) < 0:
             self.h = v
             return
@@ -93,8 +111,10 @@ class Track:
         self.hits += 1
         self.missed = 0
 
-    def update_heading(self, theta):
+    def update_heading(self, theta, dt=None):
         v = np.array([math.cos(theta), math.sin(theta)])
+        if dt is not None:
+            self._update_yaw_rate(theta, dt)
         if self.h is None:
             self.h = v
             return
@@ -112,17 +132,39 @@ class Track:
         n = np.linalg.norm(h)
         self.h = h / n if n > 1e-6 else v
 
+    def _update_yaw_rate(self, theta, dt):
+        if self._last_heading is not None and dt > 0:
+            delta = (theta - self._last_heading + math.pi) % (2.0 * math.pi) - math.pi
+            measured = delta / dt
+            self.yaw_rate = (1.0 - HEADING_ALPHA) * self.yaw_rate + HEADING_ALPHA * measured
+        self._last_heading = theta
+
 
 class RobotTracker:
     def __init__(self):
         self.us = None
         self.enemy = None
         self.t = None
+        self._us_track_id = 0
+        self._own_last_obs_time = None
+        self._enemy_last_obs_time = None
+        self._orientation_confirmed = False
+        self._orientation_candidate = False
+        self._orientation_candidate_frames = 0
+        self.own_pos_conf = 0.0
+        self.own_yaw_conf = 0.0
+        self.enemy_pos_conf = 0.0
+        self.enemy_yaw_conf = 0.0
 
     # ------------------------------------------------------------------
-    def update(self, dets, tag_xy, t, tag_theta=None):
+    def update(self, dets, tag_xy, t, tag_theta=None, tag_ids=None):
         dt = 1 / 30 if self.t is None else min(max(t - self.t, 1e-3), 0.25)
         self.t = t
+        self.update_orientation(tag_ids)
+        self.own_pos_conf = 0.0
+        self.own_yaw_conf = 0.0
+        self.enemy_pos_conf = 0.0
+        self.enemy_yaw_conf = 0.0
 
         for tr in (self.us, self.enemy):
             if tr:
@@ -135,24 +177,30 @@ class RobotTracker:
 
         # 1. The tag is the only thing that really knows who "us" is.
         if tag_seen:
+            self.own_pos_conf = 1.0
+            self._own_last_obs_time = t
             us_born = self.us is None
             if us_born:
                 self.us = Track(tag_xy[0], tag_xy[1], theta=tag_theta, hits=CONFIRM_HITS)
+                self._us_track_id += 1
             else:
                 self.us.update(tag_xy[0], tag_xy[1], R_TAG)
             if tag_theta is not None:
-                self.us.set_heading(tag_theta)
+                self.us.set_heading(tag_theta, dt)
+                self.own_yaw_conf = 1.0
             if dets:
                 j = min(range(len(dets)),
                         key=lambda i: math.hypot(dets[i].x - tag_xy[0], dets[i].y - tag_xy[1]))
                 if math.hypot(dets[j].x - tag_xy[0], dets[j].y - tag_xy[1]) < TAG_CLAIM_PX:
                     used.add(j)
                     if tag_theta is None:                    # only trust YOLO heading without the tag
-                        self.us.update_heading(dets[j].theta)
+                        self.us.update_heading(dets[j].theta, dt)
+                        self.own_yaw_conf = dets[j].conf
             # An "enemy" that was really us before we knew our identity.
             if us_born and self.enemy is not None:
                 if math.hypot(self.enemy.s[0] - tag_xy[0], self.enemy.s[1] - tag_xy[1]) < TAG_CLAIM_PX:
                     self.enemy = None
+                    self._enemy_last_obs_time = None
 
         # 2. Associate leftover detections with whichever tracks still need one.
         tracks = [tr for tr in ((None if tag_seen else self.us), self.enemy) if tr]
@@ -165,7 +213,16 @@ class RobotTracker:
             else:
                 d = dets[c]
                 tr.update(d.x, d.y, R_YOLO)
-                tr.update_heading(d.theta)
+                tr.update_heading(d.theta, dt)
+                if tr is self.us:
+                    self.own_pos_conf = d.conf
+                    self._own_last_obs_time = t
+                    if tag_theta is None:
+                        self.own_yaw_conf = d.conf
+                elif tr is self.enemy:
+                    self.enemy_pos_conf = d.conf
+                    self.enemy_yaw_conf = d.conf
+                    self._enemy_last_obs_time = t
                 used.add(c)
         if tag_seen and self.us:
             self.us.missed = 0
@@ -178,16 +235,41 @@ class RobotTracker:
                 d = dets[i]
                 if self.us is None or math.hypot(d.x - self.us.s[0], d.y - self.us.s[1]) > MIN_SEPARATION:
                     self.enemy = Track(d.x, d.y, d.theta)
+                    self._enemy_last_obs_time = t
                     break
 
         # 4. Drop dead tracks.
         if self.enemy and (self.enemy.missed > MAX_MISSED_ENEMY or
                            (self.enemy.hits < CONFIRM_HITS and self.enemy.missed > 2)):
             self.enemy = None
+            self._enemy_last_obs_time = None
         if self.us and self.us.missed > MAX_MISSED_US:
             self.us = None
+            self._own_last_obs_time = None
 
-        return self.state()
+        return self.state(t)
+
+    def update_orientation(self, tag_ids):
+        """Debounce upright/inverted orientation from the majority of seen tags."""
+        if not tag_ids:
+            return
+
+        upright_count = sum(1 for tag_id in tag_ids if 0 <= tag_id <= 3)
+        inverted_count = sum(1 for tag_id in tag_ids if 4 <= tag_id <= 7)
+
+        if inverted_count > upright_count:
+            candidate = True
+        else:
+            candidate = False
+
+        if candidate == self._orientation_candidate:
+            self._orientation_candidate_frames += 1
+        else:
+            self._orientation_candidate = candidate
+            self._orientation_candidate_frames = 1
+
+        if self._orientation_candidate_frames >= ORIENTATION_DEBOUNCE_FRAMES:
+            self._orientation_confirmed = candidate
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -213,13 +295,41 @@ class RobotTracker:
                 best_cost, best = cost, dict(enumerate(combo))
         return best
 
-    def state(self):
+    def state(self, now=None):
+        if now is None:
+            now = self.t
+
         out = {}
         for name in ("us", "enemy"):
             tr = getattr(self, name)
             if tr is not None and tr.hits >= CONFIRM_HITS:
                 x, y = tr.pos
-                out[name] = (x, y, tr.theta, tr.missed)
+                vx, vy = tr.s[2], tr.s[3]
+                out[name] = TrackState(
+                    x=x,
+                    y=y,
+                    theta=tr.theta,
+                    missed=tr.missed,
+                    vx=float(vx),
+                    vy=float(vy),
+                    yaw_rate=float(tr.yaw_rate),
+                )
             else:
                 out[name] = None
+        out["us_track_id"] = self._us_track_id
+        out["own_inverted"] = 1.0 if self._orientation_confirmed else 0.0
+        out["own_pos_conf"] = self.own_pos_conf
+        out["own_yaw_conf"] = self.own_yaw_conf
+        out["ref_pos_conf"] = self.enemy_pos_conf
+        out["ref_yaw_conf"] = self.enemy_yaw_conf
+        out["own_obs_age"] = (
+            None
+            if self._own_last_obs_time is None
+            else max(0.0, now - self._own_last_obs_time)
+        )
+        out["ref_obs_age"] = (
+            None
+            if self._enemy_last_obs_time is None
+            else max(0.0, now - self._enemy_last_obs_time)
+        )
         return out

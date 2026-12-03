@@ -3,17 +3,24 @@ main.py - Responsive Tkinter UI for Windows iGPU (OpenVINO) robot pose + ArUco t
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import math
 import sys
 import threading
 import tkinter as tk
 from tkinter import ttk
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 import cv2
 from PIL import Image, ImageTk
 
+from harness.trainer_output import (
+    DEFAULT_BAUD,
+    SerialPortInfo,
+    TrainerOutput,
+    list_trainer_ports,
+)
 from vision import (
     CameraInfo,
     CameraStream,
@@ -22,6 +29,9 @@ from vision import (
     VisionPipeline,
     list_cameras,
 )
+
+if TYPE_CHECKING:
+    from harness.harness import ActorHarness
 
 # Enable crisp DPI scaling on Windows BEFORE creating the Tk root window
 if sys.platform == "win32":
@@ -51,7 +61,13 @@ BORDER_COLOR = "#334155"
 
 
 class App:
-    def __init__(self, window: tk.Tk, window_title: str) -> None:
+    def __init__(
+        self,
+        window: tk.Tk,
+        window_title: str,
+        initial_trainer_port: Optional[str] = None,
+        trainer_baud: int = DEFAULT_BAUD,
+    ) -> None:
         self.window = window
         self.window.title(window_title)
         self.window.configure(bg=BG_ROOT)
@@ -60,6 +76,12 @@ class App:
         self._closing = False
         self._last_rendered_frame_id = -1
         self._last_result: Optional[FrameResult] = None
+        self.actor_harness: Optional[ActorHarness] = None
+        self.action_output: Optional[list[float]] = None
+        self.trainer_output = TrainerOutput()
+        self.trainer_baud = trainer_baud
+        self._trainer_connecting = False
+        self.serial_ports: list[SerialPortInfo] = []
         self._video_photo: Optional[ImageTk.PhotoImage] = None
         self._video_photo_size: tuple[int, int] = (0, 0)
         self._last_viewport_size: tuple[int, int] = (0, 0)
@@ -78,8 +100,11 @@ class App:
         self._build_ui()
         self._bind_events()
 
-        # Populate camera list quickly (DirectShow COM takes ~15ms)
+        # Populate camera & serial port lists quickly
         self.refresh_cameras(select_default=True)
+        self.refresh_serial_ports(select_port=initial_trainer_port)
+        if initial_trainer_port:
+            self._start_trainer_connect(initial_trainer_port)
 
         # Start iGPU model compilation & camera pipeline in background so UI opens instantly
         threading.Thread(target=self._init_backend, name="BackendInit", daemon=True).start()
@@ -128,6 +153,27 @@ class App:
             padding=(8, 3),
         )
         style.configure(
+            "TrainerOff.TLabel",
+            background="#334155",
+            foreground=FG_MUTED,
+            font=(FONT_UI, 9, "bold"),
+            padding=(8, 3),
+        )
+        style.configure(
+            "TrainerSafe.TLabel",
+            background="#78350f",
+            foreground="#fde68a",
+            font=(FONT_UI, 9, "bold"),
+            padding=(8, 3),
+        )
+        style.configure(
+            "TrainerArmed.TLabel",
+            background="#7f1d1d",
+            foreground="#fecaca",
+            font=(FONT_UI, 9, "bold"),
+            padding=(8, 3),
+        )
+        style.configure(
             "Action.TButton",
             background="#334155",
             foreground=FG_PRIMARY,
@@ -137,7 +183,20 @@ class App:
         )
         style.map(
             "Action.TButton",
-            background=[("active", "#475569"), ("pressed", "#1e293b")],
+            background=[("disabled", "#1e293b"), ("active", "#475569"), ("pressed", "#1e293b")],
+            foreground=[("disabled", "#475569"), ("active", "#ffffff")],
+        )
+        style.configure(
+            "Arm.TButton",
+            background="#b91c1c",
+            foreground="#ffffff",
+            borderwidth=0,
+            padding=(10, 4),
+            font=(FONT_UI, 9, "bold"),
+        )
+        style.map(
+            "Arm.TButton",
+            background=[("active", "#dc2626"), ("pressed", "#991b1b")],
             foreground=[("active", "#ffffff")],
         )
         style.configure(
@@ -209,6 +268,57 @@ class App:
             command=self.toggle_fullscreen,
         )
         self.fullscreen_btn.grid(row=0, column=6, sticky="e")
+
+        # ---- Row 1 inside Top Bar: EdgeTX Trainer Controls ----
+        ttk.Label(top_bar, text="Trainer:", style="Bar.TLabel").grid(
+            row=1, column=0, padx=(0, 6), pady=(6, 0), sticky="w"
+        )
+
+        self.port_var = tk.StringVar(value="No serial ports")
+        self.port_combo = ttk.Combobox(
+            top_bar,
+            textvariable=self.port_var,
+            state="readonly",
+            width=30,
+            style="Cam.TCombobox",
+        )
+        self.port_combo.grid(row=1, column=1, padx=(0, 6), pady=(6, 0), sticky="w")
+
+        self.port_scan_btn = ttk.Button(
+            top_bar,
+            text="Scan",
+            style="Action.TButton",
+            command=self.refresh_serial_ports,
+        )
+        self.port_scan_btn.grid(row=1, column=2, padx=(0, 14), pady=(6, 0), sticky="w")
+
+        trainer_btns = ttk.Frame(top_bar, style="Bar.TFrame")
+        trainer_btns.grid(row=1, column=3, columnspan=2, pady=(6, 0), sticky="w")
+
+        self.trainer_connect_btn = ttk.Button(
+            trainer_btns,
+            text="Connect",
+            style="Action.TButton",
+            command=self.toggle_trainer_connection,
+        )
+        self.trainer_connect_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.arm_btn = ttk.Button(
+            trainer_btns,
+            text="ARM Output",
+            style="Action.TButton",
+            state="disabled",
+            command=self.toggle_arm,
+        )
+        self.arm_btn.pack(side=tk.LEFT)
+
+        self.trainer_status_var = tk.StringVar(value="Disconnected")
+        self.trainer_status_badge = ttk.Label(
+            top_bar,
+            textvariable=self.trainer_status_var,
+            style="TrainerOff.TLabel",
+        )
+        self.trainer_status_badge.grid(row=1, column=5, columnspan=2, pady=(6, 0), sticky="e")
 
         # ---- Row 1: Main Split Content (Video Left | Map + Telemetry Right) ----
         main_frame = tk.Frame(self.window, bg=BG_ROOT)
@@ -297,12 +407,14 @@ class App:
         self.us_var = tk.StringVar(value="--")
         self.enemy_var = tk.StringVar(value="--")
         self.tags_var = tk.StringVar(value="None")
+        self.action_var = tk.StringVar(value="--")
         self.cam_status_var = tk.StringVar(value="Starting...")
 
         rows = [
             ("Us (Pink):", self.us_var, "#f472b6"),
             ("Enemy (Blue):", self.enemy_var, "#60a5fa"),
             ("ArUco Tags:", self.tags_var, "#fbbf24"),
+            ("Action:", self.action_var, "#34d399"),
             ("Camera:", self.cam_status_var, FG_MUTED),
         ]
         for r_idx, (title, var, color) in enumerate(rows):
@@ -325,7 +437,7 @@ class App:
 
         tk.Label(
             card,
-            text="Shortcuts: F11 Fullscreen  •  Esc Exit Fullscreen",
+            text="Shortcuts: F11 Fullscreen  •  Esc Exit Fullscreen  •  Space Disarm",
             bg=BG_CARD,
             fg=FG_MUTED,
             font=(FONT_UI, 8),
@@ -336,12 +448,13 @@ class App:
         self.window.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.window.bind("<F11>", self._on_toggle_fullscreen_key)
         self.window.bind("<Escape>", self._on_escape_key)
+        self.window.bind("<space>", self._on_space_disarm_key)
         self.camera_combo.bind("<<ComboboxSelected>>", self._on_camera_selected)
         self.video_container.bind("<Configure>", self._on_viewport_resize)
         self.canvas.bind("<Configure>", self._on_viewport_resize)
 
     # ------------------------------------------------------------------
-    # Fullscreen & Camera Selection
+    # Fullscreen, Camera & Trainer Selection
     # ------------------------------------------------------------------
     def _on_toggle_fullscreen_key(self, _event=None) -> None:
         self.toggle_fullscreen()
@@ -349,6 +462,97 @@ class App:
     def _on_escape_key(self, _event=None) -> None:
         if self.is_fullscreen:
             self.toggle_fullscreen(force=False)
+
+    def _on_space_disarm_key(self, _event=None) -> None:
+        if self.trainer_output.is_armed:
+            self.trainer_output.set_armed(False, actor_harness=self.actor_harness)
+            self._sync_trainer_ui()
+
+    def refresh_serial_ports(self, select_port: Optional[str] = None) -> None:
+        self.serial_ports = list_trainer_ports()
+        if select_port and all(p.device != select_port for p in self.serial_ports):
+            self.serial_ports.insert(0, SerialPortInfo(select_port, select_port))
+
+        if not self.serial_ports:
+            self.port_combo["values"] = ["No serial ports"]
+            self.port_var.set("No serial ports")
+            return
+
+        self.port_combo["values"] = [p.label for p in self.serial_ports]
+        target = select_port or self.trainer_output.port
+        if target:
+            for idx, p in enumerate(self.serial_ports):
+                if p.device == target:
+                    self.port_combo.current(idx)
+                    return
+        self.port_combo.current(0)
+
+    def _selected_serial_device(self) -> Optional[str]:
+        idx = self.port_combo.current()
+        if 0 <= idx < len(self.serial_ports):
+            return self.serial_ports[idx].device
+        return None
+
+    def toggle_trainer_connection(self) -> None:
+        if self._trainer_connecting:
+            return
+        if self.trainer_output.is_connected:
+            self.trainer_output.disconnect(actor_harness=self.actor_harness)
+            self._sync_trainer_ui()
+            return
+
+        port = self._selected_serial_device()
+        if not port:
+            self.trainer_status_var.set("Select a serial port")
+            return
+        self._start_trainer_connect(port)
+
+    def _start_trainer_connect(self, port: str) -> None:
+        self._trainer_connecting = True
+        self.trainer_connect_btn.configure(state="disabled", text="Connecting...")
+        self.arm_btn.configure(state="disabled")
+        self.trainer_status_var.set(f"Connecting {port}...")
+
+        def _worker() -> None:
+            try:
+                self.trainer_output.connect(port, baudrate=self.trainer_baud)
+            except Exception:
+                pass
+            finally:
+                self._trainer_connecting = False
+
+        threading.Thread(target=_worker, name="TrainerConnect", daemon=True).start()
+
+    def toggle_arm(self) -> None:
+        if not self.trainer_output.is_connected:
+            return
+        self.trainer_output.set_armed(
+            not self.trainer_output.is_armed,
+            actor_harness=self.actor_harness,
+        )
+        self._sync_trainer_ui()
+
+    def _sync_trainer_ui(self) -> None:
+        if self._trainer_connecting:
+            return
+        connected = self.trainer_output.is_connected
+        armed = self.trainer_output.is_armed
+        self.trainer_status_var.set(self.trainer_output.status)
+
+        if connected:
+            self.trainer_connect_btn.configure(state="normal", text="Disconnect")
+            self.arm_btn.configure(
+                state="normal",
+                text="DISARM (Space)" if armed else "ARM Output",
+                style="Arm.TButton" if armed else "Action.TButton",
+            )
+            self.trainer_status_badge.configure(
+                style="TrainerArmed.TLabel" if armed else "TrainerSafe.TLabel"
+            )
+        else:
+            self.trainer_connect_btn.configure(state="normal", text="Connect")
+            self.arm_btn.configure(state="disabled", text="ARM Output", style="Action.TButton")
+            self.trainer_status_badge.configure(style="TrainerOff.TLabel")
 
     def toggle_fullscreen(self, force: Optional[bool] = None) -> None:
         self.is_fullscreen = (not self.is_fullscreen) if force is None else force
@@ -413,6 +617,12 @@ class App:
     # ------------------------------------------------------------------
     def _init_backend(self) -> None:
         try:
+            from harness.harness import ActorHarness
+
+            actor = ActorHarness()
+            actor.initialize()
+            self.actor_harness = actor
+
             model = OpenVINOPoseModel()
             if self._closing:
                 return
@@ -420,7 +630,12 @@ class App:
                 self.selected_camera_index if self.selected_camera_index is not None else 0
             )
             cam_stream = CameraStream(initial_index=initial_idx)
-            pipeline = VisionPipeline(cam_stream, model)
+            pipeline = VisionPipeline(
+                cam_stream,
+                model,
+                actor_harness=actor,
+                action_callback=self._on_action,
+            )
 
             self.model = model
             self.camera_stream = cam_stream
@@ -432,12 +647,18 @@ class App:
         except Exception as exc:
             self._init_error = str(exc)
 
+    def _on_action(self, _frame_id: int, action: list[float], _state: dict) -> None:
+        self.action_output = action
+        self.trainer_output.send_action(action, actor_harness=self.actor_harness)
+
     # ------------------------------------------------------------------
     # UI Rendering Loop (Main Thread Only)
     # ------------------------------------------------------------------
     def _ui_tick(self) -> None:
         if self._closing:
             return
+
+        self._sync_trainer_ui()
 
         if self._init_error is not None:
             self.device_var.set("Init Error")
@@ -477,10 +698,21 @@ class App:
             if s is None:
                 var.set("--")
             else:
-                x, y, theta, missed = s
-                deg = math.degrees(theta)
-                tag = "LOCKED" if missed == 0 else f"COAST ({missed})"
-                var.set(f"({x:6.1f}, {y:6.1f})  {deg:+6.1f}°  [{tag}]")
+                deg = math.degrees(s.theta)
+                tag = "LOCKED" if s.missed == 0 else f"COAST ({s.missed})"
+                var.set(f"({s.x:6.1f}, {s.y:6.1f})  {deg:+6.1f}°  [{tag}]")
+
+        if res.action is not None and len(res.action) >= 3:
+            av, aw, awpn = res.action[0], res.action[1], res.action[2]
+            if self.trainer_output.is_armed:
+                u0, u1, u2 = self.trainer_output.last_channels_us[:3]
+                self.action_var.set(
+                    f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [{u0}/{u1}/{u2} us]"
+                )
+            else:
+                self.action_var.set(f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [SAFE]")
+        else:
+            self.action_var.set("--")
 
         # 2. Fit annotated video frame into video_container preserving aspect ratio
         cw = max(1, self.video_container.winfo_width() - 4)
@@ -562,17 +794,16 @@ class App:
             s = res.state.get(name)
             if s is None:
                 continue
-            x, y, theta, missed = s
-            mx, my = to_map(x, y)
-            r = 7 if missed == 0 else 5
+            mx, my = to_map(s.x, s.y)
+            r = 7 if s.missed == 0 else 5
             self.canvas.create_oval(
                 mx - r, my - r, mx + r, my + r, fill=color, outline="#0f172a", width=1.5
             )
             self.canvas.create_line(
                 mx,
                 my,
-                mx + arrow_len * math.cos(theta),
-                my + arrow_len * math.sin(theta),
+                mx + arrow_len * math.cos(s.theta),
+                my + arrow_len * math.sin(s.theta),
                 fill="#0f172a",
                 width=2,
                 arrow=tk.LAST,
@@ -593,6 +824,7 @@ class App:
     # ------------------------------------------------------------------
     def on_closing(self) -> None:
         self._closing = True
+        self.trainer_output.disconnect(actor_harness=self.actor_harness)
         if self.pipeline is not None:
             self.pipeline.stop()
         if self.camera_stream is not None:
@@ -601,8 +833,23 @@ class App:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Robot Vision Tracker & EdgeTX Actor Control")
+    parser.add_argument("--port", help="EdgeTX trainer serial port (e.g. COM3 or /dev/ttyACM0)")
+    parser.add_argument(
+        "--baud",
+        type=int,
+        default=DEFAULT_BAUD,
+        help=f"EdgeTX trainer baud rate (default {DEFAULT_BAUD})",
+    )
+    args = parser.parse_args()
+
     root = tk.Tk()
-    App(root, "Robot Vision Tracker (OpenVINO iGPU)")
+    App(
+        root,
+        "Robot Vision Tracker (OpenVINO iGPU)",
+        initial_trainer_port=args.port,
+        trainer_baud=args.baud,
+    )
     root.mainloop()
 
 
