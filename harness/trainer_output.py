@@ -19,6 +19,11 @@ if TYPE_CHECKING:
     from harness.harness import ActorHarness
 
 
+MODEL_ACTIVE_CHANNEL = 3  # 0-indexed CH3 (EdgeTX TR4 / 1-indexed channel 4)
+MODEL_ACTIVE_LOW_US = PPM_MIN_US
+MODEL_ACTIVE_HIGH_US = PPM_MAX_US
+
+
 @dataclass(frozen=True)
 class SerialPortInfo:
     device: str
@@ -47,15 +52,27 @@ def normalized_to_us(value: float) -> int:
     return max(PPM_MIN_US, min(PPM_MAX_US, us))
 
 
-def action_to_channels_us(action: Sequence[float]) -> tuple[int, ...]:
-    """Map [a_v, a_w, a_weapon] to CH0..CH2 signed PPM us, keeping CH3..CH7 neutral."""
+def safe_channels_us() -> tuple[int, ...]:
+    """Return neutral CH0..CH2/CH4..CH7 (1500 us) with model-active CH3 LOW (1000 us)."""
+    channels = [PPM_CENTER_US] * NUM_CHANNELS
+    channels[MODEL_ACTIVE_CHANNEL] = MODEL_ACTIVE_LOW_US
+    return tuple(channels)
+
+
+def action_to_channels_us(
+    action: Sequence[float],
+    *,
+    model_active: bool = True,
+) -> tuple[int, ...]:
+    """Map [a_v, a_w, a_weapon] to CH0..CH2 signed PPM us and CH3 (TR4) binary active flag."""
     if len(action) < 3 or not all(math.isfinite(v) for v in action[:3]):
-        return (PPM_CENTER_US,) * NUM_CHANNELS
+        return safe_channels_us()
     return (
         normalized_to_us(action[0]),  # CH0 (TR1): a_v
         normalized_to_us(action[1]),  # CH1 (TR2): a_w
         normalized_to_us(action[2]),  # CH2 (TR3): a_weapon
-        *(PPM_CENTER_US for _ in range(NUM_CHANNELS - 3)),
+        MODEL_ACTIVE_HIGH_US if model_active else MODEL_ACTIVE_LOW_US,  # CH3 (TR4): model active
+        *(PPM_CENTER_US for _ in range(NUM_CHANNELS - 4)),
     )
 
 
@@ -72,7 +89,7 @@ class TrainerOutput:
         self._port: Optional[str] = None
         self._armed = False
         self._status = "Disconnected"
-        self._last_channels_us: tuple[int, ...] = (PPM_CENTER_US,) * NUM_CHANNELS
+        self._last_channels_us: tuple[int, ...] = safe_channels_us()
 
     @property
     def is_connected(self) -> bool:
@@ -83,6 +100,15 @@ class TrainerOutput:
     def is_armed(self) -> bool:
         with self._lock:
             return self._trainer is not None and self._armed
+
+    @property
+    def is_model_active(self) -> bool:
+        with self._lock:
+            return (
+                self._trainer is not None
+                and self._armed
+                and self._last_channels_us[MODEL_ACTIVE_CHANNEL] == MODEL_ACTIVE_HIGH_US
+            )
 
     @property
     def port(self) -> Optional[str]:
@@ -100,14 +126,21 @@ class TrainerOutput:
             return self._last_channels_us
 
     def connect(self, port: str, baudrate: int = DEFAULT_BAUD) -> None:
-        """Connect to the EdgeTX adapter in a safe, disarmed state."""
+        """Connect to the EdgeTX adapter in a safe, disarmed state with CH3 LOW."""
         self.disconnect()
         with self._lock:
             self._status = f"Connecting {port}..."
+        safe = safe_channels_us()
+        trainer: Optional[EdgeTXTrainer] = None
         try:
             trainer = self._trainer_factory(port, baudrate=baudrate)
-            trainer.failsafe()
+            trainer.set_all_us(safe)
         except Exception as exc:
+            if trainer is not None:
+                try:
+                    trainer.close(send_failsafe=True)
+                except Exception:
+                    pass
             with self._lock:
                 self._status = f"Connect failed: {exc}"
             raise
@@ -116,22 +149,29 @@ class TrainerOutput:
             self._trainer = trainer
             self._port = port
             self._armed = False
-            self._last_channels_us = (PPM_CENTER_US,) * NUM_CHANNELS
+            self._last_channels_us = safe
             self._status = f"{port} • DISARMED"
 
     def disconnect(self, actor_harness: Optional[ActorHarness] = None) -> None:
-        """Disarm, send firmware failsafe, and close the serial port."""
+        """Disarm, send safe channels (CH3 LOW), and close the serial port."""
+        safe = safe_channels_us()
         with self._lock:
             trainer = self._trainer
             self._trainer = None
             self._port = None
             self._armed = False
-            self._last_channels_us = (PPM_CENTER_US,) * NUM_CHANNELS
+            self._last_channels_us = safe
             self._status = "Disconnected"
 
         if trainer is not None:
+            sent_safe = False
             try:
-                trainer.close(send_failsafe=True)
+                trainer.set_all_us(safe)
+                sent_safe = True
+            except Exception:
+                pass
+            try:
+                trainer.close(send_failsafe=not sent_safe)
             except Exception:
                 pass
         if actor_harness is not None:
@@ -141,6 +181,7 @@ class TrainerOutput:
         self, armed: bool, actor_harness: Optional[ActorHarness] = None
     ) -> bool:
         """Arm or disarm live action transmission. Returns the resulting armed state."""
+        safe = safe_channels_us()
         with self._lock:
             if self._trainer is None:
                 self._armed = False
@@ -151,10 +192,10 @@ class TrainerOutput:
 
             self._armed = armed
             if not armed:
-                self._last_channels_us = (PPM_CENTER_US,) * NUM_CHANNELS
+                self._last_channels_us = safe
                 self._status = f"{self._port} • DISARMED"
                 try:
-                    self._trainer.failsafe()
+                    self._trainer.set_all_us(safe)
                 except Exception as exc:
                     self._drop_connection_locked(f"TX error: {exc}")
             else:
@@ -165,17 +206,32 @@ class TrainerOutput:
             actor_harness.reset_state()
         return result
 
+    def send_safe(self, actor_harness: Optional[ActorHarness] = None) -> None:
+        """Send neutral drive/weapon channels with CH3 LOW without changing armed state."""
+        safe = safe_channels_us()
+        with self._lock:
+            trainer = self._trainer
+            if trainer is not None:
+                try:
+                    trainer.set_all_us(safe)
+                    self._last_channels_us = safe
+                except Exception as exc:
+                    self._drop_connection_locked(f"Disconnected ({exc})")
+
+        if actor_harness is not None:
+            actor_harness.set_previous_drive_commands(0.0, 0.0, 0.0)
+
     def send_action(
         self,
         action: Sequence[float],
         actor_harness: Optional[ActorHarness] = None,
     ) -> Optional[tuple[int, ...]]:
-        """Immediately transmit [a_v, a_w, a_weapon] atomically over EdgeTX PPM when armed."""
+        """Immediately transmit [a_v, a_w, a_weapon] and CH3 active flag atomically when armed."""
         channels_us: Optional[tuple[int, ...]] = None
         with self._lock:
             trainer = self._trainer
             if trainer is not None and self._armed:
-                candidate = action_to_channels_us(action)
+                candidate = action_to_channels_us(action, model_active=True)
                 try:
                     trainer.set_all_us(candidate)
                     self._last_channels_us = candidate
@@ -199,7 +255,7 @@ class TrainerOutput:
         self._trainer = None
         self._port = None
         self._armed = False
-        self._last_channels_us = (PPM_CENTER_US,) * NUM_CHANNELS
+        self._last_channels_us = safe_channels_us()
         self._status = status_msg
         if trainer is not None:
             try:

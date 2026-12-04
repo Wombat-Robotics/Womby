@@ -17,15 +17,17 @@ Usage:
 import math
 from dataclasses import dataclass
 from itertools import product
+from typing import Optional
 
 import numpy as np
 
-# ---------------- tuning knobs ----------------
+# ---------------- tuning knobs (camera pixel defaults) ----------------
 MIN_CONF = 0.35          # ignore YOLO detections below this
 MAX_DETS = 4             # only consider the N most confident detections
 SIGMA_A = 1500.0         # px/s^2: how violently a robot can accelerate (raise if lag)
 R_YOLO = 10.0            # px std-dev of a YOLO position measurement
 R_TAG = 4.0              # px std-dev of a tag measurement
+INIT_VEL_STD = 400.0     # px/s initial velocity std-dev
 TAG_CLAIM_PX = 60.0      # YOLO detection this close to the tag is "us"
 GATE_BASE = 70.0         # px: how far a detection may be from a prediction
 GATE_GROWTH = 25.0       # px added per missed frame (track gets more forgiving)
@@ -38,6 +40,40 @@ FLIP_FRAMES = 4          # a 180-degree heading flip must persist this long
 HEADING_ALPHA = 0.3      # heading smoothing (0..1, higher = more responsive)
 TAG_HEADING_ALPHA = 0.5  # tag heading smoothing (tag is reliable, so respond fast)
 ORIENTATION_DEBOUNCE_FRAMES = 2
+
+
+@dataclass(frozen=True)
+class TrackerConfig:
+    """Coordinate-frame-aware Kalman and gating parameters."""
+
+    coord_frame: str = "image_px"
+    sigma_a: float = SIGMA_A
+    r_yolo: float = R_YOLO
+    r_tag: float = R_TAG
+    init_vel_std: float = INIT_VEL_STD
+    tag_claim_dist: float = TAG_CLAIM_PX
+    gate_base: float = GATE_BASE
+    gate_growth: float = GATE_GROWTH
+    gate_max: float = GATE_MAX
+    min_separation: float = MIN_SEPARATION
+
+
+PIXEL_TRACKER_CONFIG = TrackerConfig()
+
+# Physical meter-space parameters for perspective-rectified flat 2D arena tracking
+# (arena-up frame: +X right, +Y up, origin at arena center, CCW theta).
+ARENA_METER_TRACKER_CONFIG = TrackerConfig(
+    coord_frame="arena_m",
+    sigma_a=3.0,
+    r_yolo=0.018,
+    r_tag=0.006,
+    init_vel_std=1.0,
+    tag_claim_dist=0.12,
+    gate_base=0.15,
+    gate_growth=0.045,
+    gate_max=0.50,
+    min_separation=0.07,
+)
 
 
 @dataclass
@@ -60,9 +96,15 @@ class TrackState:
 
 
 class Track:
-    def __init__(self, x, y, theta=None, hits=1):
-        self.s = np.array([x, y, 0.0, 0.0])           # [x, y, vx, vy]
-        self.P = np.diag([R_YOLO**2, R_YOLO**2, 400.0**2, 400.0**2])
+    def __init__(self, x, y, theta=None, hits=1, config: TrackerConfig = PIXEL_TRACKER_CONFIG):
+        self.config = config
+        self.s = np.array([x, y, 0.0, 0.0], dtype=np.float64)  # [x, y, vx, vy]
+        self.P = np.diag([
+            config.r_yolo**2,
+            config.r_yolo**2,
+            config.init_vel_std**2,
+            config.init_vel_std**2,
+        ])
         self.h = None if theta is None else np.array([math.cos(theta), math.sin(theta)])
         self.hits = hits
         self.missed = 0
@@ -95,10 +137,10 @@ class Track:
         F = np.eye(4)
         F[0, 2] = F[1, 3] = dt
         d2, d3, d4 = dt**2, dt**3 / 2, dt**4 / 4
-        Q = SIGMA_A**2 * np.array([[d4, 0, d3, 0],
-                                   [0, d4, 0, d3],
-                                   [d3, 0, d2, 0],
-                                   [0, d3, 0, d2]])
+        Q = self.config.sigma_a**2 * np.array([[d4, 0, d3, 0],
+                                               [0, d4, 0, d3],
+                                               [d3, 0, d2, 0],
+                                               [0, d3, 0, d2]])
         self.s = F @ self.s
         self.P = F @ self.P @ F.T + Q
 
@@ -141,7 +183,8 @@ class Track:
 
 
 class RobotTracker:
-    def __init__(self):
+    def __init__(self, config: Optional[TrackerConfig] = None):
+        self.config = PIXEL_TRACKER_CONFIG if config is None else config
         self.us = None
         self.enemy = None
         self.t = None
@@ -158,6 +201,7 @@ class RobotTracker:
 
     # ------------------------------------------------------------------
     def update(self, dets, tag_xy, t, tag_theta=None, tag_ids=None):
+        cfg = self.config
         dt = 1 / 30 if self.t is None else min(max(t - self.t, 1e-3), 0.25)
         self.t = t
         self.update_orientation(tag_ids)
@@ -181,38 +225,38 @@ class RobotTracker:
             self._own_last_obs_time = t
             us_born = self.us is None
             if us_born:
-                self.us = Track(tag_xy[0], tag_xy[1], theta=tag_theta, hits=CONFIRM_HITS)
+                self.us = Track(tag_xy[0], tag_xy[1], theta=tag_theta, hits=CONFIRM_HITS, config=cfg)
                 self._us_track_id += 1
             else:
-                self.us.update(tag_xy[0], tag_xy[1], R_TAG)
+                self.us.update(tag_xy[0], tag_xy[1], cfg.r_tag)
             if tag_theta is not None:
                 self.us.set_heading(tag_theta, dt)
                 self.own_yaw_conf = 1.0
             if dets:
                 j = min(range(len(dets)),
                         key=lambda i: math.hypot(dets[i].x - tag_xy[0], dets[i].y - tag_xy[1]))
-                if math.hypot(dets[j].x - tag_xy[0], dets[j].y - tag_xy[1]) < TAG_CLAIM_PX:
+                if math.hypot(dets[j].x - tag_xy[0], dets[j].y - tag_xy[1]) < cfg.tag_claim_dist:
                     used.add(j)
                     if tag_theta is None:                    # only trust YOLO heading without the tag
                         self.us.update_heading(dets[j].theta, dt)
                         self.own_yaw_conf = dets[j].conf
             # An "enemy" that was really us before we knew our identity.
             if us_born and self.enemy is not None:
-                if math.hypot(self.enemy.s[0] - tag_xy[0], self.enemy.s[1] - tag_xy[1]) < TAG_CLAIM_PX:
+                if math.hypot(self.enemy.s[0] - tag_xy[0], self.enemy.s[1] - tag_xy[1]) < cfg.tag_claim_dist:
                     self.enemy = None
                     self._enemy_last_obs_time = None
 
         # 2. Associate leftover detections with whichever tracks still need one.
         tracks = [tr for tr in ((None if tag_seen else self.us), self.enemy) if tr]
         free = [i for i in range(len(dets)) if i not in used]
-        match = self._match(tracks, free, dets)
+        match = self._match(tracks, free, dets, cfg)
         for k, tr in enumerate(tracks):
             c = match.get(k)
             if c is None:
                 tr.missed += 1
             else:
                 d = dets[c]
-                tr.update(d.x, d.y, R_YOLO)
+                tr.update(d.x, d.y, cfg.r_yolo)
                 tr.update_heading(d.theta, dt)
                 if tr is self.us:
                     self.own_pos_conf = d.conf
@@ -233,8 +277,8 @@ class RobotTracker:
                 if i in used:
                     continue
                 d = dets[i]
-                if self.us is None or math.hypot(d.x - self.us.s[0], d.y - self.us.s[1]) > MIN_SEPARATION:
-                    self.enemy = Track(d.x, d.y, d.theta)
+                if self.us is None or math.hypot(d.x - self.us.s[0], d.y - self.us.s[1]) > cfg.min_separation:
+                    self.enemy = Track(d.x, d.y, d.theta, config=cfg)
                     self._enemy_last_obs_time = t
                     break
 
@@ -273,9 +317,9 @@ class RobotTracker:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _match(tracks, free, dets):
+    def _match(tracks, free, dets, cfg: TrackerConfig = PIXEL_TRACKER_CONFIG):
         """Best assignment of detections to <=2 tracks (brute force is fine)."""
-        gates = [min(GATE_BASE + GATE_GROWTH * tr.missed, GATE_MAX) for tr in tracks]
+        gates = [min(cfg.gate_base + cfg.gate_growth * tr.missed, cfg.gate_max) for tr in tracks]
         best, best_cost = {}, float("inf")
         for combo in product(free + [None], repeat=len(tracks)):
             picked = [c for c in combo if c is not None]
@@ -316,6 +360,7 @@ class RobotTracker:
                 )
             else:
                 out[name] = None
+        out["coord_frame"] = self.config.coord_frame
         out["us_track_id"] = self._us_track_id
         out["own_inverted"] = 1.0 if self._orientation_confirmed else 0.0
         out["own_pos_conf"] = self.own_pos_conf

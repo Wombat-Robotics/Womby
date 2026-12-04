@@ -8,6 +8,8 @@ from typing import Optional, TYPE_CHECKING
 
 import torch
 
+from harness.perspective import ArenaPerspective, DEFAULT_PERSPECTIVE_PATH
+
 if TYPE_CHECKING:
     from tracker import TrackState
     from vision import FrameResult
@@ -38,6 +40,7 @@ class ActorHarness:
         *,
         meters_per_px: Optional[float] = None,
         arena_span_m: Optional[float] = None,
+        perspective: Optional[ArenaPerspective] = None,
         batch_size: int = 1,
     ) -> None:
         self.model_path = Path(model_path)
@@ -49,12 +52,15 @@ class ActorHarness:
         self.fields = self.manifest["observation_schema"]["fields"]
         self.max_stale_age_s: float = self.control_config["kalman_estimator"]["max_stale_age_s"]
 
-        # Physical scale: prefer calibrated meters_per_px; otherwise fit the square arena
-        # span (2 * own_x scale = 1.2192 m by default) isotropically inside min(w, h).
+        # Physical scale: prefer calibrated perspective mapping or meters_per_px;
+        # otherwise fit the square arena span (2 * own_x scale = 1.2192 m) inside min(w, h).
         self.meters_per_px = meters_per_px
         self.arena_span_m = (
             float(self.fields[0]["scale"]) * 2.0 if arena_span_m is None else float(arena_span_m)
         )
+        self.default_arena_width_m = float(self.fields[0]["scale"]) * 2.0
+        self.default_arena_height_m = float(self.fields[1]["scale"]) * 2.0
+        self._perspective: Optional[ArenaPerspective] = perspective
 
         self._h_shape = self._resolve_shape(self.abi["inputs"]["h_in"]["shape"])
         self._c_shape = self._resolve_shape(self.abi["inputs"]["c_in"]["shape"])
@@ -115,6 +121,42 @@ class ActorHarness:
         with self._lock:
             self._initialize_locked()
 
+    @property
+    def perspective(self) -> Optional[ArenaPerspective]:
+        with self._lock:
+            return self._perspective
+
+    def set_perspective(
+        self,
+        perspective: Optional[ArenaPerspective],
+        *,
+        reset: bool = True,
+    ) -> None:
+        """Install or clear the 4-corner arena perspective mapping."""
+        with self._lock:
+            self._perspective = perspective
+            if reset:
+                self._reset_recurrent_locked()
+                self._last_us_track_id = None
+
+    def load_perspective(
+        self,
+        path: Path = DEFAULT_PERSPECTIVE_PATH,
+        *,
+        reset: bool = True,
+    ) -> Optional[ArenaPerspective]:
+        """Load saved arena perspective calibration from JSON if present."""
+        loaded = ArenaPerspective.load(path)
+        self.set_perspective(loaded, reset=reset)
+        return loaded
+
+    def is_point_in_arena(self, px: float, py: float, frame_w: int, frame_h: int) -> bool:
+        """Return True if camera pixel (px, py) lies within the active arena quad (or unmapped)."""
+        persp = self.perspective
+        if persp is None:
+            return True
+        return persp.for_frame_size(frame_w, frame_h).contains_image_point(px, py)
+
     def reset_state(self) -> None:
         """Reset LSTM hidden states and action/command history per manifest reset triggers."""
         with self._lock:
@@ -168,22 +210,41 @@ class ActorHarness:
         if us is None:
             return obs
 
-        # Convert camera image coords (+x right, +y down, CW theta) into arena-up (+x right,
-        # +y up, CCW theta) with isotropic meter scaling for both positions and velocities.
+        coord_frame = state.get("coord_frame", "image_px")
         w = max(frame_w, 1)
         h = max(frame_h, 1)
-        m_per_px = self._scale_m_per_px(w, h)
+        persp_obj = self._perspective
+        persp = persp_obj.for_frame_size(w, h) if persp_obj is not None else None
 
-        own_x = (us.x - 0.5 * w) * m_per_px
-        own_y = -(us.y - 0.5 * h) * m_per_px
-        theta_arena = -us.theta
+        if coord_frame == "arena_m":
+            # Tracker already operates in the flat 2D arena-up plane (+X right, +Y up, CCW theta, m).
+            own_x = float(us.x)
+            own_y = float(us.y)
+            theta_arena = float(us.theta)
+            vx_arena = float(us.vx)
+            vy_arena = float(us.vy)
+            own_yaw_rate = float(us.yaw_rate)
+        elif persp is not None:
+            # Map raw camera-pixel tracker state through the homography + local Jacobian.
+            own_x, own_y, theta_arena, vx_arena, vy_arena, own_yaw_rate = (
+                persp.map_image_state_to_arena(
+                    us.x, us.y, us.theta, us.vx, us.vy, us.yaw_rate
+                )
+            )
+        else:
+            # Fallback: convert camera image coords (+x right, +y down, CW theta) into arena-up
+            # (+x right, +y up, CCW theta) with isotropic meter scaling.
+            m_per_px = self._scale_m_per_px(w, h)
+            own_x = (us.x - 0.5 * w) * m_per_px
+            own_y = -(us.y - 0.5 * h) * m_per_px
+            theta_arena = -us.theta
+            vx_arena = us.vx * m_per_px
+            vy_arena = -us.vy * m_per_px
+            own_yaw_rate = -us.yaw_rate
+
         cos_a = math.cos(theta_arena)
         sin_a = math.sin(theta_arena)
-
-        vx_arena = us.vx * m_per_px
-        vy_arena = -us.vy * m_per_px
         own_v_forward, own_v_lateral = _to_body(vx_arena, vy_arena, cos_a, sin_a)
-        own_yaw_rate = -us.yaw_rate
         own_inverted = state.get("own_inverted", self.fields[7]["neutral"])
 
         # Own pose, heading-frame velocity, CCW yaw rate, and inversion flag (0-7).
@@ -197,19 +258,46 @@ class ActorHarness:
             return obs
 
         # Opponent relative position, heading, relative velocity, and CCW yaw rate (8-14).
-        dx_arena = (enemy.x - us.x) * m_per_px
-        dy_arena = -(enemy.y - us.y) * m_per_px
+        if coord_frame == "arena_m":
+            enemy_x = float(enemy.x)
+            enemy_y = float(enemy.y)
+            enemy_theta_arena = float(enemy.theta)
+            enemy_vx_arena = float(enemy.vx)
+            enemy_vy_arena = float(enemy.vy)
+            enemy_yaw_rate = float(enemy.yaw_rate)
+        elif persp is not None:
+            (
+                enemy_x,
+                enemy_y,
+                enemy_theta_arena,
+                enemy_vx_arena,
+                enemy_vy_arena,
+                enemy_yaw_rate,
+            ) = persp.map_image_state_to_arena(
+                enemy.x, enemy.y, enemy.theta, enemy.vx, enemy.vy, enemy.yaw_rate
+            )
+        else:
+            m_per_px = self._scale_m_per_px(w, h)
+            enemy_x = (enemy.x - 0.5 * w) * m_per_px
+            enemy_y = -(enemy.y - 0.5 * h) * m_per_px
+            enemy_theta_arena = -enemy.theta
+            enemy_vx_arena = enemy.vx * m_per_px
+            enemy_vy_arena = -enemy.vy * m_per_px
+            enemy_yaw_rate = -enemy.yaw_rate
+
+        dx_arena = enemy_x - own_x
+        dy_arena = enemy_y - own_y
         ref_x_body, ref_y_body = _to_body(dx_arena, dy_arena, cos_a, sin_a)
 
-        dvx_arena = enemy.vx * m_per_px - vx_arena
-        dvy_arena = -enemy.vy * m_per_px - vy_arena
+        dvx_arena = enemy_vx_arena - vx_arena
+        dvy_arena = enemy_vy_arena - vy_arena
         ref_dvx_body, ref_dvy_body = _to_body(dvx_arena, dvy_arena, cos_a, sin_a)
 
         self._set_obs(obs, 8, (ref_x_body, ref_y_body))
         if enemy.missed == 0:
-            heading_delta = (-enemy.theta) - theta_arena
+            heading_delta = enemy_theta_arena - theta_arena
             self._set_obs(obs, 10, (math.sin(heading_delta), math.cos(heading_delta)))
-        self._set_obs(obs, 12, (ref_dvx_body, ref_dvy_body, -enemy.yaw_rate))
+        self._set_obs(obs, 12, (ref_dvx_body, ref_dvy_body, enemy_yaw_rate))
 
         return obs
 

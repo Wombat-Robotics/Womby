@@ -9,12 +9,20 @@ import math
 import sys
 import threading
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk
 from typing import Optional, TYPE_CHECKING
 
 import cv2
+import numpy as np
 from PIL import Image, ImageTk
 
+from harness.perspective import (
+    ArenaPerspective,
+    CORNER_LABELS,
+    DEFAULT_ARENA_SPAN_M,
+    DEFAULT_PERSPECTIVE_PATH,
+)
 from harness.trainer_output import (
     DEFAULT_BAUD,
     SerialPortInfo,
@@ -67,6 +75,7 @@ class App:
         window_title: str,
         initial_trainer_port: Optional[str] = None,
         trainer_baud: int = DEFAULT_BAUD,
+        perspective_path: Path = DEFAULT_PERSPECTIVE_PATH,
     ) -> None:
         self.window = window
         self.window.title(window_title)
@@ -84,8 +93,23 @@ class App:
         self.serial_ports: list[SerialPortInfo] = []
         self._video_photo: Optional[ImageTk.PhotoImage] = None
         self._video_photo_size: tuple[int, int] = (0, 0)
+        self._video_disp_rect: Optional[tuple[float, float, int, int, int, int]] = None
         self._last_viewport_size: tuple[int, int] = (0, 0)
         self._last_canvas_size: tuple[int, int] = (0, 0)
+
+        # Arena perspective calibration state
+        self.perspective_path = Path(perspective_path)
+        self.perspective: Optional[ArenaPerspective] = None
+        try:
+            self.perspective = ArenaPerspective.load(self.perspective_path)
+        except Exception:
+            self.perspective = None
+        self._picking_corners = False
+        self._pending_corners: list[tuple[float, float]] = []
+        self._pick_cursor_frame: Optional[tuple[float, float]] = None
+        self._dragging_corner_idx: Optional[int] = None
+        self._hovered_corner_idx: Optional[int] = None
+        self._perspective_error: Optional[str] = None
 
         self.cameras: list[CameraInfo] = []
         self.selected_camera_index: Optional[int] = None
@@ -99,6 +123,7 @@ class App:
         self._configure_styles()
         self._build_ui()
         self._bind_events()
+        self._sync_perspective_ui()
 
         # Populate camera & serial port lists quickly
         self.refresh_cameras(select_default=True)
@@ -174,6 +199,27 @@ class App:
             padding=(8, 3),
         )
         style.configure(
+            "ArenaOff.TLabel",
+            background="#334155",
+            foreground=FG_MUTED,
+            font=(FONT_UI, 9, "bold"),
+            padding=(8, 3),
+        )
+        style.configure(
+            "ArenaPick.TLabel",
+            background="#78350f",
+            foreground="#fde68a",
+            font=(FONT_UI, 9, "bold"),
+            padding=(8, 3),
+        )
+        style.configure(
+            "ArenaOn.TLabel",
+            background="#164e63",
+            foreground="#a5f3fc",
+            font=(FONT_UI, 9, "bold"),
+            padding=(8, 3),
+        )
+        style.configure(
             "Action.TButton",
             background="#334155",
             foreground=FG_PRIMARY,
@@ -185,6 +231,27 @@ class App:
             "Action.TButton",
             background=[("disabled", "#1e293b"), ("active", "#475569"), ("pressed", "#1e293b")],
             foreground=[("disabled", "#475569"), ("active", "#ffffff")],
+        )
+        style.configure(
+            "PickActive.TButton",
+            background="#d97706",
+            foreground="#ffffff",
+            borderwidth=0,
+            padding=(10, 4),
+            font=(FONT_UI, 9, "bold"),
+        )
+        style.map(
+            "PickActive.TButton",
+            background=[("active", "#f59e0b"), ("pressed", "#b45309")],
+            foreground=[("active", "#ffffff")],
+        )
+        style.configure(
+            "Dim.TEntry",
+            fieldbackground="#0f172a",
+            foreground=FG_PRIMARY,
+            insertcolor=FG_PRIMARY,
+            borderwidth=1,
+            padding=(4, 2),
         )
         style.configure(
             "Arm.TButton",
@@ -320,6 +387,81 @@ class App:
         )
         self.trainer_status_badge.grid(row=1, column=5, columnspan=2, pady=(6, 0), sticky="e")
 
+        # ---- Row 2 inside Top Bar: Arena Perspective Mapping Controls ----
+        ttk.Label(top_bar, text="Arena:", style="Bar.TLabel").grid(
+            row=2, column=0, padx=(0, 6), pady=(6, 0), sticky="w"
+        )
+
+        arena_ctrl = ttk.Frame(top_bar, style="Bar.TFrame")
+        arena_ctrl.grid(row=2, column=1, columnspan=4, pady=(6, 0), sticky="w")
+
+        self.pick_corners_btn = ttk.Button(
+            arena_ctrl,
+            text="Set 4 Corners",
+            style="Action.TButton",
+            command=self.toggle_corner_picking,
+        )
+        self.pick_corners_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.rotate_arena_btn = ttk.Button(
+            arena_ctrl,
+            text="Rotate 90°",
+            style="Action.TButton",
+            state="disabled",
+            command=self.rotate_arena_corners,
+        )
+        self.rotate_arena_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.clear_arena_btn = ttk.Button(
+            arena_ctrl,
+            text="Clear",
+            style="Action.TButton",
+            state="disabled",
+            command=self.clear_perspective,
+        )
+        self.clear_arena_btn.pack(side=tk.LEFT, padx=(0, 14))
+
+        init_w = (
+            self.perspective.arena_width_m if self.perspective is not None else DEFAULT_ARENA_SPAN_M
+        )
+        init_h = (
+            self.perspective.arena_height_m
+            if self.perspective is not None
+            else DEFAULT_ARENA_SPAN_M
+        )
+        self.arena_w_var = tk.StringVar(value=f"{init_w:.4f}")
+        self.arena_h_var = tk.StringVar(value=f"{init_h:.4f}")
+
+        ttk.Label(arena_ctrl, text="W:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 3))
+        self.arena_w_entry = ttk.Entry(
+            arena_ctrl, textvariable=self.arena_w_var, width=7, style="Dim.TEntry"
+        )
+        self.arena_w_entry.pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Label(arena_ctrl, text="H:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 3))
+        self.arena_h_entry = ttk.Entry(
+            arena_ctrl, textvariable=self.arena_h_var, width=7, style="Dim.TEntry"
+        )
+        self.arena_h_entry.pack(side=tk.LEFT, padx=(0, 4))
+
+        ttk.Label(arena_ctrl, text="m", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 6))
+
+        self.apply_dims_btn = ttk.Button(
+            arena_ctrl,
+            text="Apply Scale",
+            style="Action.TButton",
+            command=self.apply_arena_dimensions,
+        )
+        self.apply_dims_btn.pack(side=tk.LEFT)
+
+        self.arena_status_var = tk.StringVar(value="Perspective: Off (Full Frame)")
+        self.arena_status_badge = ttk.Label(
+            top_bar,
+            textvariable=self.arena_status_var,
+            style="ArenaOff.TLabel",
+        )
+        self.arena_status_badge.grid(row=2, column=5, columnspan=2, pady=(6, 0), sticky="e")
+
         # ---- Row 1: Main Split Content (Video Left | Map + Telemetry Right) ----
         main_frame = tk.Frame(self.window, bg=BG_ROOT)
         main_frame.grid(row=1, column=0, sticky="nsew", padx=10, pady=10)
@@ -359,9 +501,10 @@ class App:
         # Header & Legend
         map_header = tk.Frame(side_panel, bg=BG_CARD, padx=10, pady=6)
         map_header.grid(row=0, column=0, sticky="ew")
+        self.map_title_var = tk.StringVar(value="Arena Map")
         tk.Label(
             map_header,
-            text="Arena Map",
+            textvariable=self.map_title_var,
             bg=BG_CARD,
             fg=FG_PRIMARY,
             font=(FONT_UI, 10, "bold"),
@@ -437,7 +580,7 @@ class App:
 
         tk.Label(
             card,
-            text="Shortcuts: F11 Fullscreen  •  Esc Exit Fullscreen  •  Space Disarm",
+            text="F11 Fullscreen • Esc Cancel/Exit • Space Disarm • Drag arena corners to fine-tune",
             bg=BG_CARD,
             fg=FG_MUTED,
             font=(FONT_UI, 8),
@@ -452,6 +595,16 @@ class App:
         self.camera_combo.bind("<<ComboboxSelected>>", self._on_camera_selected)
         self.video_container.bind("<Configure>", self._on_viewport_resize)
         self.canvas.bind("<Configure>", self._on_viewport_resize)
+        self.arena_w_entry.bind("<Return>", lambda _e: self.apply_arena_dimensions())
+        self.arena_h_entry.bind("<Return>", lambda _e: self.apply_arena_dimensions())
+
+        # Interactive 4-corner arena perspective picking & live handle dragging
+        self.video_label.bind("<ButtonPress-1>", self._on_video_press)
+        self.video_label.bind("<B1-Motion>", self._on_video_drag)
+        self.video_label.bind("<ButtonRelease-1>", self._on_video_release)
+        self.video_label.bind("<Motion>", self._on_video_hover)
+        self.video_label.bind("<Leave>", self._on_video_leave)
+        self.video_label.bind("<ButtonPress-3>", self._on_video_right_click)
 
     # ------------------------------------------------------------------
     # Fullscreen, Camera & Trainer Selection
@@ -460,8 +613,368 @@ class App:
         self.toggle_fullscreen()
 
     def _on_escape_key(self, _event=None) -> None:
+        if self._picking_corners:
+            self._cancel_corner_picking()
+            return
         if self.is_fullscreen:
             self.toggle_fullscreen(force=False)
+
+    # ------------------------------------------------------------------
+    # Arena Perspective Mapping UI & Mouse Interaction
+    # ------------------------------------------------------------------
+    def _parse_arena_dimensions(self) -> Optional[tuple[float, float]]:
+        try:
+            w_m = float(self.arena_w_var.get().strip())
+            h_m = float(self.arena_h_var.get().strip())
+            if not (math.isfinite(w_m) and math.isfinite(h_m) and w_m > 0.0 and h_m > 0.0):
+                raise ValueError
+            return w_m, h_m
+        except ValueError:
+            self._perspective_error = "Arena W & H must be positive numbers (m)"
+            self._sync_perspective_ui()
+            return None
+
+    def _apply_perspective(
+        self,
+        perspective: Optional[ArenaPerspective],
+        *,
+        save: bool = True,
+    ) -> None:
+        self.perspective = perspective
+        self._perspective_error = None
+        if self.pipeline is not None:
+            self.pipeline.set_perspective(perspective)
+        elif self.actor_harness is not None:
+            self.actor_harness.set_perspective(perspective, reset=True)
+
+        if save:
+            try:
+                if perspective is not None:
+                    perspective.save(self.perspective_path)
+                elif self.perspective_path.exists():
+                    self.perspective_path.unlink()
+            except Exception as exc:
+                self._perspective_error = f"Save failed: {exc}"
+
+        self._sync_perspective_ui()
+        self._last_rendered_frame_id = -1
+
+    def _sync_perspective_ui(self) -> None:
+        if self._picking_corners:
+            idx = len(self._pending_corners)
+            label = CORNER_LABELS[min(idx, 3)]
+            self.pick_corners_btn.configure(text="Cancel Pick", style="PickActive.TButton")
+            self.rotate_arena_btn.configure(state="disabled")
+            self.clear_arena_btn.configure(state="normal" if self.perspective is not None else "disabled")
+            if self._perspective_error:
+                self.arena_status_var.set(self._perspective_error)
+            else:
+                self.arena_status_var.set(f"Click corner {idx + 1}/4: {label}")
+            self.arena_status_badge.configure(style="ArenaPick.TLabel")
+            self.video_label.configure(cursor="crosshair")
+            return
+
+        self.pick_corners_btn.configure(
+            text="Redefine Corners" if self.perspective is not None else "Set 4 Corners",
+            style="Action.TButton",
+        )
+        has_persp = self.perspective is not None
+        self.rotate_arena_btn.configure(state="normal" if has_persp else "disabled")
+        self.clear_arena_btn.configure(state="normal" if has_persp else "disabled")
+
+        if self._perspective_error:
+            self.arena_status_var.set(self._perspective_error)
+            self.arena_status_badge.configure(style="ArenaPick.TLabel")
+        elif self.perspective is not None:
+            self.arena_status_var.set(
+                f"Perspective: {self.perspective.arena_width_m:.2f}×{self.perspective.arena_height_m:.2f} m"
+            )
+            self.arena_status_badge.configure(style="ArenaOn.TLabel")
+            self.map_title_var.set("Arena Map (2D Plane)")
+        else:
+            self.arena_status_var.set("Perspective: Off (Full Frame)")
+            self.arena_status_badge.configure(style="ArenaOff.TLabel")
+            self.map_title_var.set("Arena Map (Full Frame)")
+
+        if self._dragging_corner_idx is not None or self._hovered_corner_idx is not None:
+            self.video_label.configure(cursor="fleur")
+        else:
+            self.video_label.configure(cursor="")
+
+    def toggle_corner_picking(self) -> None:
+        if self._picking_corners:
+            self._cancel_corner_picking()
+            return
+        self._picking_corners = True
+        self._pending_corners = []
+        self._pick_cursor_frame = None
+        self._dragging_corner_idx = None
+        self._hovered_corner_idx = None
+        self._perspective_error = None
+        self._sync_perspective_ui()
+        self._last_rendered_frame_id = -1
+
+    def _cancel_corner_picking(self) -> None:
+        self._picking_corners = False
+        self._pending_corners = []
+        self._pick_cursor_frame = None
+        self._perspective_error = None
+        self._sync_perspective_ui()
+        self._last_rendered_frame_id = -1
+
+    def rotate_arena_corners(self) -> None:
+        if self.perspective is None:
+            return
+        rotated = self.perspective.rotated_90(clockwise=True)
+        self.arena_w_var.set(f"{rotated.arena_width_m:.4f}")
+        self.arena_h_var.set(f"{rotated.arena_height_m:.4f}")
+        self._apply_perspective(rotated, save=True)
+
+    def clear_perspective(self) -> None:
+        self._picking_corners = False
+        self._pending_corners = []
+        self._pick_cursor_frame = None
+        self._dragging_corner_idx = None
+        self._hovered_corner_idx = None
+        self._apply_perspective(None, save=True)
+
+    def apply_arena_dimensions(self) -> None:
+        dims = self._parse_arena_dimensions()
+        if dims is None:
+            return
+        w_m, h_m = dims
+        self._perspective_error = None
+        if self.perspective is not None:
+            self._apply_perspective(self.perspective.with_dimensions(w_m, h_m), save=True)
+        else:
+            self._sync_perspective_ui()
+
+    def _widget_to_frame(
+        self, ex: float, ey: float, *, clamp: bool = False
+    ) -> Optional[tuple[float, float]]:
+        if self._video_disp_rect is None:
+            return None
+        ox, oy, disp_w, disp_h, frame_w, frame_h = self._video_disp_rect
+        if disp_w <= 1 or disp_h <= 1:
+            return None
+        u = (ex - ox) / float(disp_w)
+        v = (ey - oy) / float(disp_h)
+        if not clamp and not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            return None
+        u = max(0.0, min(1.0, u))
+        v = max(0.0, min(1.0, v))
+        return u * max(frame_w - 1, 1), v * max(frame_h - 1, 1)
+
+    def _find_corner_handle(self, ex: float, ey: float, radius_px: float = 16.0) -> Optional[int]:
+        if self.perspective is None or self._video_disp_rect is None:
+            return None
+        ox, oy, disp_w, disp_h, frame_w, frame_h = self._video_disp_rect
+        if disp_w <= 1 or disp_h <= 1 or frame_w <= 1 or frame_h <= 1:
+            return None
+        active = self.perspective.for_frame_size(frame_w, frame_h)
+        sx = disp_w / float(frame_w)
+        sy = disp_h / float(frame_h)
+        best_idx: Optional[int] = None
+        best_dist = radius_px
+        for idx in range(4):
+            hx = ox + float(active.corners[idx, 0]) * sx
+            hy = oy + float(active.corners[idx, 1]) * sy
+            d = math.hypot(ex - hx, ey - hy)
+            if d <= best_dist:
+                best_dist = d
+                best_idx = idx
+        return best_idx
+
+    def _on_video_press(self, event) -> None:
+        if self._picking_corners:
+            pt = self._widget_to_frame(event.x, event.y, clamp=False)
+            if pt is None or self._video_disp_rect is None:
+                return
+            self._perspective_error = None
+            self._pending_corners.append(pt)
+            if len(self._pending_corners) < 4:
+                self._sync_perspective_ui()
+                self._last_rendered_frame_id = -1
+                return
+
+            dims = self._parse_arena_dimensions()
+            w_m, h_m = dims if dims is not None else (DEFAULT_ARENA_SPAN_M, DEFAULT_ARENA_SPAN_M)
+            _, _, _, _, frame_w, frame_h = self._video_disp_rect
+            try:
+                new_persp = ArenaPerspective(
+                    self._pending_corners,
+                    arena_width_m=w_m,
+                    arena_height_m=h_m,
+                    frame_size=(frame_w, frame_h),
+                )
+            except ValueError as exc:
+                # Reject invalid 4th corner so user can re-place it cleanly.
+                self._pending_corners.pop()
+                self._perspective_error = str(exc)
+                self._sync_perspective_ui()
+                self._last_rendered_frame_id = -1
+                return
+
+            self._picking_corners = False
+            self._pending_corners = []
+            self._pick_cursor_frame = None
+            self._apply_perspective(new_persp, save=True)
+            return
+
+        # Not picking: allow grabbing an existing arena corner handle to fine-tune.
+        hit = self._find_corner_handle(event.x, event.y)
+        if hit is not None:
+            self._dragging_corner_idx = hit
+            self._hovered_corner_idx = hit
+            self._sync_perspective_ui()
+            self._last_rendered_frame_id = -1
+
+    def _on_video_drag(self, event) -> None:
+        if self._dragging_corner_idx is None or self.perspective is None:
+            return
+        pt = self._widget_to_frame(event.x, event.y, clamp=True)
+        if pt is None or self._video_disp_rect is None:
+            return
+        _, _, _, _, frame_w, frame_h = self._video_disp_rect
+        active = self.perspective.for_frame_size(frame_w, frame_h)
+        try:
+            updated = active.with_corner(self._dragging_corner_idx, pt[0], pt[1])
+        except ValueError:
+            return
+        self._apply_perspective(updated, save=False)
+
+    def _on_video_release(self, _event) -> None:
+        if self._dragging_corner_idx is None:
+            return
+        self._dragging_corner_idx = None
+        if self.perspective is not None:
+            try:
+                self.perspective.save(self.perspective_path)
+            except Exception as exc:
+                self._perspective_error = f"Save failed: {exc}"
+        self._sync_perspective_ui()
+        self._last_rendered_frame_id = -1
+
+    def _on_video_hover(self, event) -> None:
+        if self._picking_corners:
+            pt = self._widget_to_frame(event.x, event.y, clamp=False)
+            if pt != self._pick_cursor_frame:
+                self._pick_cursor_frame = pt
+                self._last_rendered_frame_id = -1
+            return
+
+        if self._dragging_corner_idx is not None:
+            return
+
+        hit = self._find_corner_handle(event.x, event.y)
+        if hit != self._hovered_corner_idx:
+            self._hovered_corner_idx = hit
+            self._sync_perspective_ui()
+            self._last_rendered_frame_id = -1
+
+    def _on_video_leave(self, _event) -> None:
+        changed = False
+        if self._pick_cursor_frame is not None:
+            self._pick_cursor_frame = None
+            changed = True
+        if self._hovered_corner_idx is not None and self._dragging_corner_idx is None:
+            self._hovered_corner_idx = None
+            self._sync_perspective_ui()
+            changed = True
+        if changed:
+            self._last_rendered_frame_id = -1
+
+    def _on_video_right_click(self, _event) -> None:
+        if self._picking_corners and self._pending_corners:
+            self._pending_corners.pop()
+            self._perspective_error = None
+            self._sync_perspective_ui()
+            self._last_rendered_frame_id = -1
+
+    def _draw_interactive_video_overlay(
+        self, frame_bgr: np.ndarray, res: FrameResult
+    ) -> np.ndarray:
+        """Draw corner-picking preview or active handle highlight without mutating res.annotated_bgr."""
+        need_overlay = (
+            self._picking_corners
+            or self._hovered_corner_idx is not None
+            or self._dragging_corner_idx is not None
+        )
+        if not need_overlay:
+            return frame_bgr
+
+        img = frame_bgr.copy()
+        if self._picking_corners:
+            pts = [(int(round(x)), int(round(y))) for x, y in self._pending_corners]
+            for i in range(len(pts) - 1):
+                cv2.line(img, pts[i], pts[i + 1], (40, 210, 250), 2, cv2.LINE_AA)
+
+            if self._pick_cursor_frame is not None:
+                cur = (
+                    int(round(self._pick_cursor_frame[0])),
+                    int(round(self._pick_cursor_frame[1])),
+                )
+                if pts:
+                    cv2.line(img, pts[-1], cur, (80, 220, 255), 2, cv2.LINE_AA)
+                if len(pts) == 3:
+                    cv2.line(img, cur, pts[0], (160, 230, 255), 1, cv2.LINE_AA)
+                cv2.circle(img, cur, 6, (80, 220, 255), 2, cv2.LINE_AA)
+
+            for i, p in enumerate(pts):
+                cv2.circle(img, p, 9, (15, 23, 42), -1, cv2.LINE_AA)
+                cv2.circle(img, p, 7, (40, 200, 255), -1, cv2.LINE_AA)
+                cv2.putText(
+                    img,
+                    f"{i + 1}:{CORNER_LABELS[i]}",
+                    (p[0] + 10, p[1] - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (15, 23, 42),
+                    3,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    img,
+                    f"{i + 1}:{CORNER_LABELS[i]}",
+                    (p[0] + 10, p[1] - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (100, 230, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+            next_idx = len(pts)
+            banner = (
+                f"Click Arena Corner {next_idx + 1}/4: {CORNER_LABELS[min(next_idx, 3)]}   "
+                "(Right-click: Undo  |  Esc: Cancel)"
+            )
+            cv2.rectangle(img, (12, 12), (min(res.frame_w - 12, 680), 46), (15, 23, 42), -1)
+            cv2.rectangle(img, (12, 12), (min(res.frame_w - 12, 680), 46), (40, 190, 250), 1)
+            cv2.putText(
+                img,
+                banner,
+                (22, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (140, 235, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            return img
+
+        active_idx = (
+            self._dragging_corner_idx
+            if self._dragging_corner_idx is not None
+            else self._hovered_corner_idx
+        )
+        if active_idx is not None and self.perspective is not None:
+            active_persp = self.perspective.for_frame_size(res.frame_w, res.frame_h)
+            hx = int(round(float(active_persp.corners[active_idx, 0])))
+            hy = int(round(float(active_persp.corners[active_idx, 1])))
+            ring_color = (40, 200, 255) if self._dragging_corner_idx is not None else (255, 255, 255)
+            cv2.circle(img, (hx, hy), 13, ring_color, 2, cv2.LINE_AA)
+        return img
 
     def _on_space_disarm_key(self, _event=None) -> None:
         if self.trainer_output.is_armed:
@@ -619,7 +1132,8 @@ class App:
         try:
             from harness.harness import ActorHarness
 
-            actor = ActorHarness()
+            initial_persp = self.perspective
+            actor = ActorHarness(perspective=initial_persp)
             actor.initialize()
             self.actor_harness = actor
 
@@ -635,13 +1149,17 @@ class App:
                 model,
                 actor_harness=actor,
                 action_callback=self._on_action,
+                reset_callback=self._on_pipeline_reset,
+                perspective=self.perspective,
             )
 
             self.model = model
             self.camera_stream = cam_stream
             self.pipeline = pipeline
 
-            # Sync in case user changed dropdown while model was compiling
+            # Sync in case user changed camera or perspective while model was compiling
+            if self.perspective is not initial_persp:
+                pipeline.set_perspective(self.perspective)
             if self.selected_camera_index is not None and self.selected_camera_index != initial_idx:
                 cam_stream.select_camera(self.selected_camera_index)
         except Exception as exc:
@@ -650,6 +1168,9 @@ class App:
     def _on_action(self, _frame_id: int, action: list[float], _state: dict) -> None:
         self.action_output = action
         self.trainer_output.send_action(action, actor_harness=self.actor_harness)
+
+    def _on_pipeline_reset(self) -> None:
+        self.trainer_output.send_safe(actor_harness=self.actor_harness)
 
     # ------------------------------------------------------------------
     # UI Rendering Loop (Main Thread Only)
@@ -693,6 +1214,7 @@ class App:
         self.cam_status_var.set(res.camera_status)
         self.tags_var.set(", ".join(str(t) for t in res.tag_ids) if res.tag_ids else "None")
 
+        is_arena_m = res.state.get("coord_frame") == "arena_m"
         for key, var in (("us", self.us_var), ("enemy", self.enemy_var)):
             s = res.state.get(key)
             if s is None:
@@ -700,14 +1222,17 @@ class App:
             else:
                 deg = math.degrees(s.theta)
                 tag = "LOCKED" if s.missed == 0 else f"COAST ({s.missed})"
-                var.set(f"({s.x:6.1f}, {s.y:6.1f})  {deg:+6.1f}°  [{tag}]")
+                if is_arena_m:
+                    var.set(f"({s.x:+5.2f}, {s.y:+5.2f})m  {deg:+6.1f}°  [{tag}]")
+                else:
+                    var.set(f"({s.x:6.1f}, {s.y:6.1f})  {deg:+6.1f}°  [{tag}]")
 
         if res.action is not None and len(res.action) >= 3:
             av, aw, awpn = res.action[0], res.action[1], res.action[2]
             if self.trainer_output.is_armed:
-                u0, u1, u2 = self.trainer_output.last_channels_us[:3]
+                u0, u1, u2, u3 = self.trainer_output.last_channels_us[:4]
                 self.action_var.set(
-                    f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [{u0}/{u1}/{u2} us]"
+                    f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [{u0}/{u1}/{u2}/{u3} us]"
                 )
             else:
                 self.action_var.set(f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [SAFE]")
@@ -722,12 +1247,19 @@ class App:
             disp_w = max(1, int(res.frame_w * scale))
             disp_h = max(1, int(res.frame_h * scale))
 
+            label_w = max(disp_w, self.video_label.winfo_width())
+            label_h = max(disp_h, self.video_label.winfo_height())
+            img_ox = (label_w - disp_w) * 0.5
+            img_oy = (label_h - disp_h) * 0.5
+            self._video_disp_rect = (img_ox, img_oy, disp_w, disp_h, res.frame_w, res.frame_h)
+
+            frame_to_show = self._draw_interactive_video_overlay(res.annotated_bgr, res)
             if disp_w != res.frame_w or disp_h != res.frame_h:
                 resized_bgr = cv2.resize(
-                    res.annotated_bgr, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR
+                    frame_to_show, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR
                 )
             else:
-                resized_bgr = res.annotated_bgr
+                resized_bgr = frame_to_show
 
             rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
             pil_img = Image.fromarray(rgb)
@@ -750,11 +1282,17 @@ class App:
 
         self.canvas.delete("all")
 
+        persp = res.perspective
+        is_arena_m = persp is not None and res.state.get("coord_frame") == "arena_m"
+
         # Fit an aspect-matched arena rectangle centered inside the canvas with padding
-        pad = 12
+        pad = 14
         avail_w = max(10, cw - 2 * pad)
         avail_h = max(10, ch - 2 * pad)
-        aspect = res.frame_w / max(1, res.frame_h)
+        if is_arena_m:
+            aspect = persp.arena_width_m / max(1e-6, persp.arena_height_m)
+        else:
+            aspect = res.frame_w / max(1, res.frame_h)
         if avail_w / avail_h > aspect:
             map_h = avail_h
             map_w = map_h * aspect
@@ -765,13 +1303,29 @@ class App:
         ox = (cw - map_w) * 0.5
         oy = (ch - map_h) * 0.5
 
-        def to_map(px: float, py: float) -> tuple[float, float]:
-            return ox + (px / res.frame_w) * map_w, oy + (py / res.frame_h) * map_h
+        if is_arena_m:
+            def to_map(x_m: float, y_m: float) -> tuple[float, float]:
+                u = (x_m + persp.half_width_m) / persp.arena_width_m
+                v = (persp.half_height_m - y_m) / persp.arena_height_m
+                return ox + u * map_w, oy + v * map_h
+        else:
+            def to_map(px: float, py: float) -> tuple[float, float]:
+                return ox + (px / res.frame_w) * map_w, oy + (py / res.frame_h) * map_h
 
         # Arena background & border
         self.canvas.create_rectangle(
             ox, oy, ox + map_w, oy + map_h, fill="#f8fafc", outline="#475569", width=2
         )
+
+        # Subtle quarter-grid lines when perspective-mapped
+        if is_arena_m:
+            for frac in (0.25, 0.75):
+                self.canvas.create_line(
+                    ox + map_w * frac, oy, ox + map_w * frac, oy + map_h, fill="#e2e8f0"
+                )
+                self.canvas.create_line(
+                    ox, oy + map_h * frac, ox + map_w, oy + map_h * frac, fill="#e2e8f0"
+                )
 
         # Center crosshair grid
         self.canvas.create_line(
@@ -781,15 +1335,57 @@ class App:
             ox, oy + map_h * 0.5, ox + map_w, oy + map_h * 0.5, fill="#93c5fd", dash=(4, 4)
         )
 
-        # Raw YOLO pose detections (red)
+        if is_arena_m:
+            # Corner labels & axis markers on the flat 2D plane
+            self.canvas.create_text(
+                ox + 6, oy + map_h - 6, anchor="sw", text="BL", fill="#94a3b8", font=(FONT_MONO, 8)
+            )
+            self.canvas.create_text(
+                ox + map_w - 6, oy + 6, anchor="ne", text="TR", fill="#94a3b8", font=(FONT_MONO, 8)
+            )
+            self.canvas.create_text(
+                ox + map_w - 6,
+                oy + map_h - 6,
+                anchor="se",
+                text=f"{persp.arena_width_m:.2f}×{persp.arena_height_m:.2f}m",
+                fill="#64748b",
+                font=(FONT_MONO, 8),
+            )
+            self.canvas.create_text(
+                ox + map_w * 0.5 + 4,
+                oy + 6,
+                anchor="nw",
+                text="+Y",
+                fill="#64748b",
+                font=(FONT_MONO, 8, "bold"),
+            )
+            self.canvas.create_text(
+                ox + map_w - 6,
+                oy + map_h * 0.5 - 4,
+                anchor="se",
+                text="+X",
+                fill="#64748b",
+                font=(FONT_MONO, 8, "bold"),
+            )
+
+        # Raw YOLO pose detections (red; only in-arena detections when perspective is active)
+        raw_arrow_len = max(12.0, min(map_w, map_h) * 0.06)
         for p in res.poses:
-            mx, my = to_map(p.cx, p.cy)
-            ex, ey = to_map(p.end_x, p.end_y)
+            if is_arena_m:
+                if not p.in_arena or p.arena_x is None or p.arena_y is None or p.arena_theta is None:
+                    continue
+                mx, my = to_map(p.arena_x, p.arena_y)
+                ex = mx + raw_arrow_len * math.cos(p.arena_theta)
+                ey = my - raw_arrow_len * math.sin(p.arena_theta)
+            else:
+                mx, my = to_map(p.cx, p.cy)
+                ex, ey = to_map(p.end_x, p.end_y)
             self.canvas.create_oval(mx - 4, my - 4, mx + 4, my + 4, fill="#ef4444", outline="")
             self.canvas.create_line(mx, my, ex, ey, fill="#dc2626", width=1.5, arrow=tk.LAST)
 
         # Tracked robots (Us = pink, Enemy = blue)
         arrow_len = max(16.0, min(map_w, map_h) * 0.08)
+        y_sign = -1.0 if is_arena_m else 1.0
         for name, color in (("us", "#ec4899"), ("enemy", "#2563eb")):
             s = res.state.get(name)
             if s is None:
@@ -803,18 +1399,21 @@ class App:
                 mx,
                 my,
                 mx + arrow_len * math.cos(s.theta),
-                my + arrow_len * math.sin(s.theta),
+                my + y_sign * arrow_len * math.sin(s.theta),
                 fill="#0f172a",
                 width=2,
                 arrow=tk.LAST,
             )
 
-        # Overlay FPS inside top-left of arena map
+        # Overlay FPS & excluded count inside top-left of arena map
+        fps_text = f"FPS {res.proc_fps:.1f}  ({res.infer_ms:.1f} ms)"
+        if res.excluded_count > 0:
+            fps_text += f"  |  Excl: {res.excluded_count}"
         self.canvas.create_text(
             ox + 8,
             oy + 10,
             anchor="nw",
-            text=f"FPS {res.proc_fps:.1f}  ({res.infer_ms:.1f} ms)",
+            text=fps_text,
             fill="#0f172a",
             font=(FONT_MONO, 9, "bold"),
         )
@@ -841,6 +1440,12 @@ def main() -> None:
         default=DEFAULT_BAUD,
         help=f"EdgeTX trainer baud rate (default {DEFAULT_BAUD})",
     )
+    parser.add_argument(
+        "--perspective",
+        type=Path,
+        default=DEFAULT_PERSPECTIVE_PATH,
+        help=f"Arena 4-corner perspective calibration JSON (default {DEFAULT_PERSPECTIVE_PATH})",
+    )
     args = parser.parse_args()
 
     root = tk.Tk()
@@ -849,6 +1454,7 @@ def main() -> None:
         "Robot Vision Tracker (OpenVINO iGPU)",
         initial_trainer_port=args.port,
         trainer_baud=args.baud,
+        perspective_path=args.perspective,
     )
     root.mainloop()
 
