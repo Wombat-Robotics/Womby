@@ -14,7 +14,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -22,6 +22,9 @@ import openvino as ov
 from openvino.preprocess import ColorFormat, PrePostProcessor
 
 from tracker import Det, RobotTracker
+
+if TYPE_CHECKING:
+    from harness.harness import ActorHarness
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_OV_MODEL_DIR = BASE_DIR / "best_openvino_model"
@@ -105,6 +108,7 @@ class FrameResult:
     total_ms: float
     device_name: str
     camera_status: str
+    action: Optional[list[float]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -765,9 +769,17 @@ class VisionPipeline:
         camera_stream: CameraStream,
         model: OpenVINOPoseModel,
         tags_path: Path = DEFAULT_TAGS_PATH,
+        actor_harness: Optional[ActorHarness] = None,
+        action_callback: Optional[Callable[[int, list[float], dict], None]] = None,
+        result_callback: Optional[Callable[[Optional[FrameResult]], None]] = None,
+        reset_callback: Optional[Callable[[], None]] = None,
     ) -> None:
         self.camera = camera_stream
         self.model = model
+        self.actor_harness = actor_harness
+        self.action_callback = action_callback
+        self.result_callback = result_callback
+        self.reset_callback = reset_callback
         self.tracker = RobotTracker()
 
         aruco_dict, self.allowed_tag_ids = load_custom_aruco_dictionary(tags_path)
@@ -824,22 +836,21 @@ class VisionPipeline:
             last_frame_id = frame_id
             if gen != last_gen:
                 self.tracker = RobotTracker()
+                if self.actor_harness is not None:
+                    self.actor_harness.reset_state()
                 proc_times.clear()
                 last_gen = gen
+                if self.reset_callback is not None:
+                    self.reset_callback()
 
             t_frame_start = time.perf_counter()
 
             # 1. Kick off async iGPU inference
             infer_meta = self.model.start_async(frame_bgr)
 
-            # 2. Run ArUco detection on CPU CONCURRENTLY while iGPU runs YOLO
+            # 2. Run ArUco detection + tag pose math on CPU CONCURRENTLY while iGPU runs YOLO
             gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
             corners, ids, _ = self.aruco_detector.detectMarkers(gray)
-
-            # 3. Collect iGPU pose results
-            poses, dets, infer_ms = self.model.wait_and_parse(infer_meta)
-
-            # 4. Filter valid ArUco tags and compute pose
             tag_xy = None
             tag_theta = None
             matched_ids: list[int] = []
@@ -858,8 +869,26 @@ class VisionPipeline:
                     )
                     tag_theta = self._tag_theta(matched_corners)
 
-            # 5. Update Kalman tracker
-            state = self.tracker.update(dets, tag_xy, frame_ts, tag_theta)
+            # 3. Collect iGPU pose results
+            poses, dets, infer_ms = self.model.wait_and_parse(infer_meta)
+
+            # 4. Update Kalman tracker
+            state = self.tracker.update(
+                dets,
+                tag_xy,
+                frame_ts,
+                tag_theta,
+                matched_ids,
+            )
+
+            # 5. Step actor model immediately (1 processed frame = 1 model update,
+            #    before frame copy and OpenCV UI annotations to minimize latency)
+            h, w = frame_bgr.shape[:2]
+            action: Optional[list[float]] = None
+            if self.actor_harness is not None:
+                action = self.actor_harness.step(frame_id, state, w, h)
+                if self.action_callback is not None:
+                    self.action_callback(frame_id, action, state)
 
             # 6. Annotate frame copy in BGR (fast OpenCV drawing)
             annotated = frame_bgr.copy()
@@ -887,7 +916,6 @@ class VisionPipeline:
                 else 0.0
             )
 
-            h, w = annotated.shape[:2]
             result = FrameResult(
                 frame_id=frame_id,
                 annotated_bgr=annotated,
@@ -902,6 +930,9 @@ class VisionPipeline:
                 total_ms=total_ms,
                 device_name=self.model.device_label,
                 camera_status=self.camera.status,
+                action=action,
             )
             with self._lock:
                 self._latest_result = result
+            if self.result_callback is not None:
+                self.result_callback(result)
