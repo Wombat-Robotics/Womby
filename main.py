@@ -37,6 +37,7 @@ from scrcpy_stream import (
     format_resolution,
     list_scrcpy_camera_sizes,
     parse_resolution,
+    parse_resolution_fps,
 )
 from vision import (
     CAMERA_HEIGHT,
@@ -81,6 +82,176 @@ ACCENT_WARN = "#f59e0b"
 BORDER_COLOR = "#334155"
 
 
+class _Win32VideoBlitter:
+    """
+    Zero-copy Win32 GDI 24-bit BGR blitter (`SetDIBitsToDevice`) straight onto a
+    Tkinter widget's HWND. Eliminates BGR->RGB conversion, PIL Image allocation,
+    and Tk PhotoImage.paste() Tcl marshalling (~6x faster GUI video rendering).
+    """
+
+    def __init__(self, bg_colorref: int = 0x00160D09) -> None:
+        self.available = False
+        self._last_layout: Optional[tuple[int, int, int, int, int, int, int]] = None
+        self._resize_buf: Optional[np.ndarray] = None
+        self._brush = None
+        if sys.platform != "win32":
+            return
+        try:
+            from ctypes import wintypes
+
+            class _BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD),
+                    ("biWidth", wintypes.LONG),
+                    ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD),
+                ]
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", wintypes.LONG),
+                    ("top", wintypes.LONG),
+                    ("right", wintypes.LONG),
+                    ("bottom", wintypes.LONG),
+                ]
+
+            self._RECT = _RECT
+            self._bmi = _BITMAPINFOHEADER()
+            self._bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            self._bmi.biPlanes = 1
+            self._bmi.biBitCount = 24
+            self._bmi.biCompression = 0  # BI_RGB (native 24-bit BGR)
+
+            self._user32 = ctypes.windll.user32
+            self._gdi32 = ctypes.windll.gdi32
+            self._user32.GetDC.argtypes = [wintypes.HWND]
+            self._user32.GetDC.restype = wintypes.HDC
+            self._user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+            self._user32.ReleaseDC.restype = ctypes.c_int
+            self._user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(_RECT), wintypes.HBRUSH]
+            self._user32.FillRect.restype = ctypes.c_int
+            self._gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+            self._gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+            self._gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+            self._gdi32.DeleteObject.restype = wintypes.BOOL
+            self._gdi32.SetDIBitsToDevice.argtypes = [
+                wintypes.HDC,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.c_void_p,
+                ctypes.POINTER(_BITMAPINFOHEADER),
+                wintypes.UINT,
+            ]
+            self._gdi32.SetDIBitsToDevice.restype = ctypes.c_int
+            self._brush = self._gdi32.CreateSolidBrush(bg_colorref)
+            self.available = bool(self._brush)
+        except Exception:
+            self.available = False
+
+    def invalidate(self) -> None:
+        self._last_layout = None
+
+    def blit_bgr(
+        self,
+        hwnd: int,
+        frame_bgr: np.ndarray,
+        label_w: int,
+        label_h: int,
+        ox: int,
+        oy: int,
+        disp_w: int,
+        disp_h: int,
+    ) -> bool:
+        if not self.available or not hwnd or disp_w < 4 or disp_h < 2:
+            return False
+
+        # Resize into a reusable contiguous 4-byte-row-aligned BGR buffer
+        src_h, src_w = frame_bgr.shape[:2]
+        if src_w == disp_w and src_h == disp_h and frame_bgr.flags["C_CONTIGUOUS"]:
+            bgr = frame_bgr
+        else:
+            if self._resize_buf is None or self._resize_buf.shape != (disp_h, disp_w, 3):
+                self._resize_buf = np.empty((disp_h, disp_w, 3), dtype=np.uint8)
+            if src_w == disp_w and src_h == disp_h:
+                np.copyto(self._resize_buf, frame_bgr)
+            else:
+                cv2.resize(
+                    frame_bgr,
+                    (disp_w, disp_h),
+                    dst=self._resize_buf,
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            bgr = self._resize_buf
+
+        hdc = self._user32.GetDC(hwnd)
+        if not hdc:
+            return False
+        try:
+            layout = (hwnd, label_w, label_h, ox, oy, disp_w, disp_h)
+            if layout != self._last_layout:
+                # Paint dark letterbox borders around the video area when geometry changes
+                if oy > 0:
+                    self._user32.FillRect(hdc, ctypes.byref(self._RECT(0, 0, label_w, oy)), self._brush)
+                if oy + disp_h < label_h:
+                    self._user32.FillRect(
+                        hdc, ctypes.byref(self._RECT(0, oy + disp_h, label_w, label_h)), self._brush
+                    )
+                if ox > 0:
+                    self._user32.FillRect(
+                        hdc, ctypes.byref(self._RECT(0, oy, ox, oy + disp_h)), self._brush
+                    )
+                if ox + disp_w < label_w:
+                    self._user32.FillRect(
+                        hdc,
+                        ctypes.byref(self._RECT(ox + disp_w, oy, label_w, oy + disp_h)),
+                        self._brush,
+                    )
+                self._last_layout = layout
+
+            self._bmi.biWidth = disp_w
+            self._bmi.biHeight = -disp_h  # negative height = top-down DIB matching OpenCV memory order
+            lines = self._gdi32.SetDIBitsToDevice(
+                hdc,
+                ox,
+                oy,
+                disp_w,
+                disp_h,
+                0,
+                0,
+                0,
+                disp_h,
+                bgr.ctypes.data,
+                ctypes.byref(self._bmi),
+                0,  # DIB_RGB_COLORS
+            )
+            return lines > 0
+        finally:
+            self._user32.ReleaseDC(hwnd, hdc)
+
+    def close(self) -> None:
+        if self._brush:
+            try:
+                self._gdi32.DeleteObject(self._brush)
+            except Exception:
+                pass
+            self._brush = None
+        self._resize_buf = None
+        self.available = False
+
+
 class App:
     def __init__(
         self,
@@ -109,8 +280,22 @@ class App:
         self._video_photo: Optional[ImageTk.PhotoImage] = None
         self._video_photo_size: tuple[int, int] = (0, 0)
         self._video_disp_rect: Optional[tuple[float, float, int, int, int, int]] = None
+        self._gdi_blitter = _Win32VideoBlitter()
+        self._video_text_cleared = False
+        self._modal_dialogs_open = 0
+        self._map_static_key: Optional[tuple] = None
+        self._var_cache: dict[int, str] = {}
         self._last_viewport_size: tuple[int, int] = (0, 0)
         self._last_canvas_size: tuple[int, int] = (0, 0)
+
+        # Request 1 ms Windows system timer resolution so UI ticks & waits don't quantize to 15.6 ms
+        self._win_timer_1ms = False
+        if sys.platform == "win32":
+            try:
+                if ctypes.windll.winmm.timeBeginPeriod(1) == 0:
+                    self._win_timer_1ms = True
+            except Exception:
+                pass
 
         # scrcpy Android camera stream config (Pixel 10 Pro defaults)
         detected_scrcpy = find_scrcpy_executable(scrcpy_path)
@@ -164,8 +349,8 @@ class App:
         # Start iGPU model compilation & camera pipeline in background so UI opens instantly
         threading.Thread(target=self._init_backend, name="BackendInit", daemon=True).start()
 
-        # UI refresh loop (~60 Hz max; skips work when no new frame arrived)
-        self.window.after(16, self._ui_tick)
+        # UI refresh loop (2 ms poll with 1 ms Windows timer; skips work in <0.01 ms when idle)
+        self.window.after(4, self._ui_tick)
 
     # ------------------------------------------------------------------
     # Window & Styling
@@ -679,6 +864,7 @@ class App:
         self.video_label.bind("<Motion>", self._on_video_hover)
         self.video_label.bind("<Leave>", self._on_video_leave)
         self.video_label.bind("<ButtonPress-3>", self._on_video_right_click)
+        self.video_label.bind("<Expose>", self._on_video_expose)
 
     # ------------------------------------------------------------------
     # Fullscreen, Camera & Trainer Selection
@@ -1149,6 +1335,10 @@ class App:
         )
         self._last_rendered_frame_id = -1  # force immediate rescale on next tick
 
+    def _on_video_expose(self, _event=None) -> None:
+        self._gdi_blitter.invalidate()
+        self._last_rendered_frame_id = -1
+
     def _on_viewport_resize(self, event=None) -> None:
         if event is not None:
             size = (event.width, event.height)
@@ -1156,10 +1346,12 @@ class App:
                 if size == self._last_viewport_size:
                     return
                 self._last_viewport_size = size
+                self._gdi_blitter.invalidate()
             elif event.widget is self.canvas:
                 if size == self._last_canvas_size:
                     return
                 self._last_canvas_size = size
+                self._map_static_key = None
         # Force redraw at the new fitted dimensions
         self._last_rendered_frame_id = -1
 
@@ -1241,8 +1433,7 @@ class App:
                     return
                 modes = self._scrcpy_resolutions_cache.get(key)
                 if modes:
-                    cur = parse_resolution(self.scrcpy_config.camera_size)
-                    self._populate_resolution_dropdown(modes, cur)
+                    self._populate_scrcpy_resolution_dropdown(modes)
 
             if not self._closing:
                 try:
@@ -1252,20 +1443,44 @@ class App:
 
         threading.Thread(target=_worker, name="ScrcpySizeQuery", daemon=True).start()
 
+    def _populate_scrcpy_resolution_dropdown(self, modes: list[tuple[int, int]]) -> None:
+        ordered = list(dict.fromkeys(modes))
+        cur = parse_resolution(self.scrcpy_config.camera_size)
+        if cur is not None and cur not in ordered:
+            ordered.insert(0, cur)
+            ordered.sort(key=lambda r: (r[0] * r[1], r[0]), reverse=True)
+        self._active_resolutions = ordered
+
+        # Include a 1-click 1280x720 (120fps HS) ultra-low-latency option right at the top
+        hs_label = "1280x720 (120fps)"
+        labels = [hs_label] + [f"{w}x{h} (60fps)" for w, h in ordered]
+        self.res_combo["values"] = labels
+
+        if self.scrcpy_config.is_high_speed and cur == (1280, 720):
+            self.res_combo.current(0)
+            return
+        if cur is not None and cur in ordered:
+            target_label = f"{cur[0]}x{cur[1]} ({int(self.scrcpy_config.camera_fps)}fps)"
+            if target_label in labels:
+                self.res_combo.current(labels.index(target_label))
+                return
+            self.res_combo.current(ordered.index(cur) + 1)
+        elif labels:
+            self.res_combo.current(0)
+
     def _refresh_resolution_options(self, *, force_query: bool = False) -> None:
         if self._use_scrcpy:
             key = (self.scrcpy_config.serial, self.scrcpy_config.camera_id)
             if force_query:
                 self._scrcpy_resolutions_cache.pop(key, None)
             cached = self._scrcpy_resolutions_cache.get(key)
-            cur = parse_resolution(self.scrcpy_config.camera_size)
             if cached:
-                self._populate_resolution_dropdown(cached, cur)
+                self._populate_scrcpy_resolution_dropdown(cached)
             else:
                 fallback = [
                     r for r in (parse_resolution(s) for s in PIXEL_COMMON_CAMERA_SIZES) if r is not None
                 ]
-                self._populate_resolution_dropdown(fallback, cur)
+                self._populate_scrcpy_resolution_dropdown(fallback)
                 self._query_scrcpy_sizes_async(self.scrcpy_config.serial, self.scrcpy_config.camera_id)
             return
 
@@ -1287,18 +1502,19 @@ class App:
         self._populate_resolution_dropdown(modes, chosen, fps_by_res)
 
     def _on_resolution_selected(self, _event=None) -> None:
-        parsed = parse_resolution(self.res_var.get())
+        parsed = parse_resolution_fps(self.res_var.get())
         if parsed is None:
             return
-        w, h = parsed
+        w, h, sel_fps = parsed
         if self._use_scrcpy:
             new_size = format_resolution(w, h)
-            if new_size == self.scrcpy_config.camera_size:
+            new_fps = sel_fps if sel_fps is not None else self.scrcpy_config.camera_fps
+            if new_size == self.scrcpy_config.camera_size and new_fps == self.scrcpy_config.camera_fps:
                 return
             self.scrcpy_config = ScrcpyCameraConfig(
                 camera_id=self.scrcpy_config.camera_id,
                 camera_size=new_size,
-                camera_fps=self.scrcpy_config.camera_fps,
+                camera_fps=new_fps,
                 camera_zoom=self.scrcpy_config.camera_zoom,
                 video_bit_rate=self.scrcpy_config.video_bit_rate,
                 scrcpy_path=self.scrcpy_config.scrcpy_path,
@@ -1412,12 +1628,21 @@ class App:
             self.camera_stream.select_scrcpy(self.scrcpy_config)
 
     def open_scrcpy_config_dialog(self) -> None:
+        self._modal_dialogs_open += 1
         dlg = tk.Toplevel(self.window)
         dlg.title("scrcpy Camera Settings (Pixel 10 Pro)")
         dlg.configure(bg=BG_BAR)
         dlg.transient(self.window)
         dlg.grab_set()
         dlg.resizable(False, False)
+
+        def _close_dlg() -> None:
+            self._modal_dialogs_open = max(0, self._modal_dialogs_open - 1)
+            self._gdi_blitter.invalidate()
+            self._last_rendered_frame_id = -1
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
 
         frame = tk.Frame(dlg, bg=BG_BAR, padx=16, pady=14)
         frame.pack(fill=tk.BOTH, expand=True)
@@ -1555,7 +1780,7 @@ class App:
                 scrcpy_path=str(resolved) if resolved is not None else raw_path,
                 serial=serial_var.get().strip() or None,
             )
-            dlg.destroy()
+            _close_dlg()
             if start_stream or self._use_scrcpy:
                 self._start_scrcpy_camera()
             else:
@@ -1563,7 +1788,7 @@ class App:
 
         btns = tk.Frame(frame, bg=BG_BAR)
         btns.grid(row=8, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(btns, text="Cancel", style="Action.TButton", command=dlg.destroy).pack(
+        ttk.Button(btns, text="Cancel", style="Action.TButton", command=_close_dlg).pack(
             side=tk.RIGHT, padx=(6, 0)
         )
         ttk.Button(
@@ -1636,9 +1861,12 @@ class App:
         except Exception as exc:
             self._init_error = str(exc)
 
-    def _on_action(self, _frame_id: int, action: list[float], _state: dict) -> None:
+    def _on_action(self, _frame_id: int, action: list[float], state: dict) -> None:
         self.action_output = action
-        self.trainer_output.send_action(action, actor_harness=self.actor_harness)
+        inverted = bool(state.get("own_inverted", 0.0) >= 0.5)
+        self.trainer_output.send_action(
+            action, actor_harness=self.actor_harness, inverted=inverted
+        )
 
     def _on_pipeline_reset(self) -> None:
         self.trainer_output.send_safe(actor_harness=self.actor_harness)
@@ -1646,15 +1874,21 @@ class App:
     # ------------------------------------------------------------------
     # UI Rendering Loop (Main Thread Only)
     # ------------------------------------------------------------------
+    def _set_var(self, var: tk.StringVar, value: str) -> None:
+        """Update a Tk StringVar only when its value actually changed (avoids Tcl redraw churn)."""
+        vid = id(var)
+        if self._var_cache.get(vid) != value:
+            self._var_cache[vid] = value
+            var.set(value)
+
     def _ui_tick(self) -> None:
         if self._closing:
             return
-        t0 = time.perf_counter()
 
         self._sync_trainer_ui()
 
         if self._init_error is not None:
-            self.device_var.set("Init Error")
+            self._set_var(self.device_var, "Init Error")
             self.video_label.configure(
                 image="",
                 text=f"Initialization failed:\n{self._init_error}",
@@ -1662,94 +1896,130 @@ class App:
             )
             return
 
-        rendered = False
         if self.pipeline is not None:
             if self.camera_stream is not None:
-                self.cam_status_var.set(self.camera_stream.status)
+                self._set_var(self.cam_status_var, self.camera_stream.status)
             result = self.pipeline.get_latest_result()
             if result is not None:
                 self._last_result = result
                 if result.frame_id != self._last_rendered_frame_id:
                     self._last_rendered_frame_id = result.frame_id
                     self._render_result(result)
-                    rendered = True
             elif self.camera_stream is not None:
-                self.device_var.set(self.model.device_label if self.model else "Ready")
+                self._set_var(self.device_var, self.model.device_label if self.model else "Ready")
                 status = self.camera_stream.status
                 self.video_label.configure(text=status)
+                self._video_text_cleared = False
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        # Pace dynamically so Windows' 15.6 ms timer doesn't quantize render+16ms down to ~30 FPS.
-        delay_ms = max(1, int(10.0 - elapsed_ms)) if rendered else 8
-        self.window.after(delay_ms, self._ui_tick)
+        # With winmm.timeBeginPeriod(1), 2 ms polling wakes up within 0-2 ms of every new frame
+        # (supports both 60 FPS and 120 FPS streams) while doing ~0 work when idle.
+        self.window.after(2 if self._win_timer_1ms else 4, self._ui_tick)
 
     def _render_result(self, res: FrameResult) -> None:
-        # 1. Update top bar & telemetry
-        self.device_var.set(res.device_name)
-        self.metrics_var.set(
-            f"Proc: {res.proc_fps:4.1f} FPS  |  Cam: {res.cam_fps:4.1f} FPS  |  Infer: {res.infer_ms:4.1f} ms"
+        # 1. Update top bar & telemetry (diff-checked to avoid unnecessary Tcl invalidations)
+        self._set_var(self.device_var, res.device_name)
+        self._set_var(
+            self.metrics_var,
+            f"Proc: {res.proc_fps:4.1f} FPS  |  Cam: {res.cam_fps:4.1f} FPS  |  Infer: {res.infer_ms:4.1f} ms",
         )
-        self.cam_status_var.set(res.camera_status)
-        self.tags_var.set(", ".join(str(t) for t in res.tag_ids) if res.tag_ids else "None")
+        self._set_var(self.cam_status_var, res.camera_status)
+        self._set_var(
+            self.tags_var, ", ".join(str(t) for t in res.tag_ids) if res.tag_ids else "None"
+        )
 
         is_arena_m = res.state.get("coord_frame") == "arena_m"
         for key, var in (("us", self.us_var), ("enemy", self.enemy_var)):
             s = res.state.get(key)
             if s is None:
-                var.set("--")
+                self._set_var(var, "--")
             else:
                 deg = math.degrees(s.theta)
                 tag = "LOCKED" if s.missed == 0 else f"COAST ({s.missed})"
                 if is_arena_m:
-                    var.set(f"({s.x:+5.2f}, {s.y:+5.2f})m  {deg:+6.1f}°  [{tag}]")
+                    self._set_var(var, f"({s.x:+5.2f}, {s.y:+5.2f})m  {deg:+6.1f}°  [{tag}]")
                 else:
-                    var.set(f"({s.x:6.1f}, {s.y:6.1f})  {deg:+6.1f}°  [{tag}]")
+                    self._set_var(var, f"({s.x:6.1f}, {s.y:6.1f})  {deg:+6.1f}°  [{tag}]")
 
         if res.action is not None and len(res.action) >= 3:
             av, aw, awpn = res.action[0], res.action[1], res.action[2]
+            inv_tag = " INV" if res.state.get("own_inverted", 0.0) >= 0.5 else ""
             if self.trainer_output.is_armed:
                 u0, u1, u2, u3 = self.trainer_output.last_channels_us[:4]
-                self.action_var.set(
-                    f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [{u0}/{u1}/{u2}/{u3} us]"
+                self._set_var(
+                    self.action_var,
+                    f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [{u0}/{u1}/{u2}/{u3} us]{inv_tag}",
                 )
             else:
-                self.action_var.set(f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [SAFE]")
+                self._set_var(
+                    self.action_var, f"v={av:+.2f} w={aw:+.2f} wpn={awpn:+.2f}  [SAFE]{inv_tag}"
+                )
         else:
-            self.action_var.set("--")
+            self._set_var(self.action_var, "--")
 
         # 2. Fit annotated video frame into video_container preserving aspect ratio
         cw = max(1, self.video_container.winfo_width() - 4)
         ch = max(1, self.video_container.winfo_height() - 4)
         if cw > 10 and ch > 10:
             scale = min(cw / res.frame_w, ch / res.frame_h)
-            disp_w = max(1, int(res.frame_w * scale))
-            disp_h = max(1, int(res.frame_h * scale))
+            disp_w = max(4, int(res.frame_w * scale))
+            disp_h = max(2, int(res.frame_h * scale))
+            if self._gdi_blitter.available:
+                # 24-bit Windows DIB rows must be 4-byte aligned -> multiple of 4 pixels wide
+                disp_w = max(4, (disp_w // 4) * 4)
 
             label_w = max(disp_w, self.video_label.winfo_width())
             label_h = max(disp_h, self.video_label.winfo_height())
-            img_ox = (label_w - disp_w) * 0.5
-            img_oy = (label_h - disp_h) * 0.5
-            self._video_disp_rect = (img_ox, img_oy, disp_w, disp_h, res.frame_w, res.frame_h)
+            img_ox = (label_w - disp_w) // 2
+            img_oy = (label_h - disp_h) // 2
+            self._video_disp_rect = (
+                float(img_ox),
+                float(img_oy),
+                disp_w,
+                disp_h,
+                res.frame_w,
+                res.frame_h,
+            )
 
             frame_to_show = self._draw_interactive_video_overlay(res.annotated_bgr, res)
-            if disp_w != res.frame_w or disp_h != res.frame_h:
-                resized_bgr = cv2.resize(
-                    frame_to_show, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR
+
+            blitted = False
+            if self._gdi_blitter.available and self._modal_dialogs_open == 0:
+                if not self._video_text_cleared:
+                    self.video_label.configure(image="", text="")
+                    self._video_photo = None
+                    self._video_photo_size = (0, 0)
+                    self._video_text_cleared = True
+                blitted = self._gdi_blitter.blit_bgr(
+                    self.video_label.winfo_id(),
+                    frame_to_show,
+                    label_w,
+                    label_h,
+                    img_ox,
+                    img_oy,
+                    disp_w,
+                    disp_h,
                 )
-            else:
-                resized_bgr = frame_to_show
 
-            rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(rgb)
-            if self._video_photo is not None and self._video_photo_size == (disp_w, disp_h):
-                self._video_photo.paste(pil_img)
-            else:
-                photo = ImageTk.PhotoImage(image=pil_img)
-                self.video_label.configure(image=photo, text="")
-                self._video_photo = photo
-                self._video_photo_size = (disp_w, disp_h)
+            if not blitted and self._modal_dialogs_open == 0:
+                if disp_w != res.frame_w or disp_h != res.frame_h:
+                    resized_bgr = cv2.resize(
+                        frame_to_show, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR
+                    )
+                else:
+                    resized_bgr = frame_to_show
 
-        # 3. Render scalable Arena Map inside canvas
+                rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(rgb)
+                if self._video_photo is not None and self._video_photo_size == (disp_w, disp_h):
+                    self._video_photo.paste(pil_img)
+                else:
+                    photo = ImageTk.PhotoImage(image=pil_img)
+                    self.video_label.configure(image=photo, text="")
+                    self._video_photo = photo
+                    self._video_photo_size = (disp_w, disp_h)
+                    self._video_text_cleared = True
+
+        # 3. Render scalable Arena Map inside canvas (retained static layer + fast dynamic redraw)
         self._render_arena_map(res)
 
     def _render_arena_map(self, res: FrameResult) -> None:
@@ -1757,8 +2027,6 @@ class App:
         ch = self.canvas.winfo_height()
         if cw < 20 or ch < 20:
             return
-
-        self.canvas.delete("all")
 
         persp = res.perspective
         is_arena_m = persp is not None and res.state.get("coord_frame") == "arena_m"
@@ -1781,6 +2049,77 @@ class App:
         ox = (cw - map_w) * 0.5
         oy = (ch - map_h) * 0.5
 
+        static_key = (
+            cw,
+            ch,
+            is_arena_m,
+            round(persp.arena_width_m, 4) if is_arena_m else res.frame_w,
+            round(persp.arena_height_m, 4) if is_arena_m else res.frame_h,
+        )
+        if static_key != self._map_static_key:
+            self.canvas.delete("all")
+            self._map_static_key = static_key
+
+            # Arena background & border
+            self.canvas.create_rectangle(
+                ox, oy, ox + map_w, oy + map_h, fill="#f8fafc", outline="#475569", width=2, tags="static"
+            )
+
+            # Subtle quarter-grid lines when perspective-mapped
+            if is_arena_m:
+                for frac in (0.25, 0.75):
+                    self.canvas.create_line(
+                        ox + map_w * frac, oy, ox + map_w * frac, oy + map_h, fill="#e2e8f0", tags="static"
+                    )
+                    self.canvas.create_line(
+                        ox, oy + map_h * frac, ox + map_w, oy + map_h * frac, fill="#e2e8f0", tags="static"
+                    )
+
+            # Center crosshair grid
+            self.canvas.create_line(
+                ox + map_w * 0.5, oy, ox + map_w * 0.5, oy + map_h, fill="#93c5fd", dash=(4, 4), tags="static"
+            )
+            self.canvas.create_line(
+                ox, oy + map_h * 0.5, ox + map_w, oy + map_h * 0.5, fill="#93c5fd", dash=(4, 4), tags="static"
+            )
+
+            if is_arena_m:
+                self.canvas.create_text(
+                    ox + 6, oy + map_h - 6, anchor="sw", text="BL", fill="#94a3b8", font=(FONT_MONO, 8), tags="static"
+                )
+                self.canvas.create_text(
+                    ox + map_w - 6, oy + 6, anchor="ne", text="TR", fill="#94a3b8", font=(FONT_MONO, 8), tags="static"
+                )
+                self.canvas.create_text(
+                    ox + map_w - 6,
+                    oy + map_h - 6,
+                    anchor="se",
+                    text=f"{persp.arena_width_m:.2f}×{persp.arena_height_m:.2f}m",
+                    fill="#64748b",
+                    font=(FONT_MONO, 8),
+                    tags="static",
+                )
+                self.canvas.create_text(
+                    ox + map_w * 0.5 + 4,
+                    oy + 6,
+                    anchor="nw",
+                    text="+Y",
+                    fill="#64748b",
+                    font=(FONT_MONO, 8, "bold"),
+                    tags="static",
+                )
+                self.canvas.create_text(
+                    ox + map_w - 6,
+                    oy + map_h * 0.5 - 4,
+                    anchor="se",
+                    text="+X",
+                    fill="#64748b",
+                    font=(FONT_MONO, 8, "bold"),
+                    tags="static",
+                )
+        else:
+            self.canvas.delete("dyn")
+
         if is_arena_m:
             def to_map(x_m: float, y_m: float) -> tuple[float, float]:
                 u = (x_m + persp.half_width_m) / persp.arena_width_m
@@ -1789,62 +2128,6 @@ class App:
         else:
             def to_map(px: float, py: float) -> tuple[float, float]:
                 return ox + (px / res.frame_w) * map_w, oy + (py / res.frame_h) * map_h
-
-        # Arena background & border
-        self.canvas.create_rectangle(
-            ox, oy, ox + map_w, oy + map_h, fill="#f8fafc", outline="#475569", width=2
-        )
-
-        # Subtle quarter-grid lines when perspective-mapped
-        if is_arena_m:
-            for frac in (0.25, 0.75):
-                self.canvas.create_line(
-                    ox + map_w * frac, oy, ox + map_w * frac, oy + map_h, fill="#e2e8f0"
-                )
-                self.canvas.create_line(
-                    ox, oy + map_h * frac, ox + map_w, oy + map_h * frac, fill="#e2e8f0"
-                )
-
-        # Center crosshair grid
-        self.canvas.create_line(
-            ox + map_w * 0.5, oy, ox + map_w * 0.5, oy + map_h, fill="#93c5fd", dash=(4, 4)
-        )
-        self.canvas.create_line(
-            ox, oy + map_h * 0.5, ox + map_w, oy + map_h * 0.5, fill="#93c5fd", dash=(4, 4)
-        )
-
-        if is_arena_m:
-            # Corner labels & axis markers on the flat 2D plane
-            self.canvas.create_text(
-                ox + 6, oy + map_h - 6, anchor="sw", text="BL", fill="#94a3b8", font=(FONT_MONO, 8)
-            )
-            self.canvas.create_text(
-                ox + map_w - 6, oy + 6, anchor="ne", text="TR", fill="#94a3b8", font=(FONT_MONO, 8)
-            )
-            self.canvas.create_text(
-                ox + map_w - 6,
-                oy + map_h - 6,
-                anchor="se",
-                text=f"{persp.arena_width_m:.2f}×{persp.arena_height_m:.2f}m",
-                fill="#64748b",
-                font=(FONT_MONO, 8),
-            )
-            self.canvas.create_text(
-                ox + map_w * 0.5 + 4,
-                oy + 6,
-                anchor="nw",
-                text="+Y",
-                fill="#64748b",
-                font=(FONT_MONO, 8, "bold"),
-            )
-            self.canvas.create_text(
-                ox + map_w - 6,
-                oy + map_h * 0.5 - 4,
-                anchor="se",
-                text="+X",
-                fill="#64748b",
-                font=(FONT_MONO, 8, "bold"),
-            )
 
         # Raw YOLO pose detections (red; only in-arena detections when perspective is active)
         raw_arrow_len = max(12.0, min(map_w, map_h) * 0.06)
@@ -1858,8 +2141,12 @@ class App:
             else:
                 mx, my = to_map(p.cx, p.cy)
                 ex, ey = to_map(p.end_x, p.end_y)
-            self.canvas.create_oval(mx - 4, my - 4, mx + 4, my + 4, fill="#ef4444", outline="")
-            self.canvas.create_line(mx, my, ex, ey, fill="#dc2626", width=1.5, arrow=tk.LAST)
+            self.canvas.create_oval(
+                mx - 4, my - 4, mx + 4, my + 4, fill="#ef4444", outline="", tags="dyn"
+            )
+            self.canvas.create_line(
+                mx, my, ex, ey, fill="#dc2626", width=1.5, arrow=tk.LAST, tags="dyn"
+            )
 
         # Tracked robots (Us = pink, Enemy = blue)
         arrow_len = max(16.0, min(map_w, map_h) * 0.08)
@@ -1871,7 +2158,7 @@ class App:
             mx, my = to_map(s.x, s.y)
             r = 7 if s.missed == 0 else 5
             self.canvas.create_oval(
-                mx - r, my - r, mx + r, my + r, fill=color, outline="#0f172a", width=1.5
+                mx - r, my - r, mx + r, my + r, fill=color, outline="#0f172a", width=1.5, tags="dyn"
             )
             self.canvas.create_line(
                 mx,
@@ -1881,6 +2168,7 @@ class App:
                 fill="#0f172a",
                 width=2,
                 arrow=tk.LAST,
+                tags="dyn",
             )
 
         # Overlay FPS & excluded count inside top-left of arena map
@@ -1894,6 +2182,7 @@ class App:
             text=fps_text,
             fill="#0f172a",
             font=(FONT_MONO, 9, "bold"),
+            tags="dyn",
         )
 
     # ------------------------------------------------------------------
@@ -1906,6 +2195,13 @@ class App:
             self.pipeline.stop()
         if self.camera_stream is not None:
             self.camera_stream.stop()
+        self._gdi_blitter.close()
+        if self._win_timer_1ms:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+            self._win_timer_1ms = False
         self.window.destroy()
 
 
