@@ -10,7 +10,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+from tkinter import filedialog, ttk
 from typing import Optional, TYPE_CHECKING
 
 import cv2
@@ -28,6 +28,11 @@ from harness.trainer_output import (
     SerialPortInfo,
     TrainerOutput,
     list_trainer_ports,
+)
+from scrcpy_stream import (
+    PIXEL_COMMON_CAMERA_SIZES,
+    ScrcpyCameraConfig,
+    find_scrcpy_executable,
 )
 from vision import (
     CameraInfo,
@@ -76,6 +81,8 @@ class App:
         initial_trainer_port: Optional[str] = None,
         trainer_baud: int = DEFAULT_BAUD,
         perspective_path: Path = DEFAULT_PERSPECTIVE_PATH,
+        scrcpy_path: Optional[str] = None,
+        start_with_scrcpy: bool = False,
     ) -> None:
         self.window = window
         self.window.title(window_title)
@@ -96,6 +103,13 @@ class App:
         self._video_disp_rect: Optional[tuple[float, float, int, int, int, int]] = None
         self._last_viewport_size: tuple[int, int] = (0, 0)
         self._last_canvas_size: tuple[int, int] = (0, 0)
+
+        # scrcpy Android camera stream config (Pixel 10 Pro defaults)
+        detected_scrcpy = find_scrcpy_executable(scrcpy_path)
+        self.scrcpy_config = ScrcpyCameraConfig(
+            scrcpy_path=str(detected_scrcpy) if detected_scrcpy is not None else scrcpy_path
+        )
+        self._use_scrcpy = bool(start_with_scrcpy)
 
         # Arena perspective calibration state
         self.perspective_path = Path(perspective_path)
@@ -124,6 +138,7 @@ class App:
         self._build_ui()
         self._bind_events()
         self._sync_perspective_ui()
+        self._sync_scrcpy_ui()
 
         # Populate camera & serial port lists quickly
         self.refresh_cameras(select_default=True)
@@ -246,6 +261,19 @@ class App:
             foreground=[("active", "#ffffff")],
         )
         style.configure(
+            "ScrcpyActive.TButton",
+            background="#0284c7",
+            foreground="#ffffff",
+            borderwidth=0,
+            padding=(10, 4),
+            font=(FONT_UI, 9, "bold"),
+        )
+        style.map(
+            "ScrcpyActive.TButton",
+            background=[("active", "#0ea5e9"), ("pressed", "#0369a1")],
+            foreground=[("active", "#ffffff")],
+        )
+        style.configure(
             "Dim.TEntry",
             fieldbackground="#0f172a",
             foreground=FG_PRIMARY,
@@ -316,11 +344,30 @@ class App:
             style="Action.TButton",
             command=lambda: self.refresh_cameras(select_default=False),
         )
-        self.refresh_btn.grid(row=0, column=2, padx=(0, 14), sticky="w")
+        self.refresh_btn.grid(row=0, column=2, padx=(0, 8), sticky="w")
+
+        cam_extra = ttk.Frame(top_bar, style="Bar.TFrame")
+        cam_extra.grid(row=0, column=3, padx=(0, 12), sticky="w")
+
+        self.scrcpy_btn = ttk.Button(
+            cam_extra,
+            text="Pixel (scrcpy)",
+            style="Action.TButton",
+            command=self.toggle_scrcpy_camera,
+        )
+        self.scrcpy_btn.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.scrcpy_cfg_btn = ttk.Button(
+            cam_extra,
+            text="Cfg",
+            style="Action.TButton",
+            command=self.open_scrcpy_config_dialog,
+        )
+        self.scrcpy_cfg_btn.pack(side=tk.LEFT, padx=(0, 10))
 
         self.device_var = tk.StringVar(value="Loading iGPU...")
-        self.device_badge = ttk.Label(top_bar, textvariable=self.device_var, style="GPU.TLabel")
-        self.device_badge.grid(row=0, column=3, padx=(0, 12), sticky="w")
+        self.device_badge = ttk.Label(cam_extra, textvariable=self.device_var, style="GPU.TLabel")
+        self.device_badge.pack(side=tk.LEFT)
 
         self.metrics_var = tk.StringVar(value="FPS: -- | Infer: -- ms")
         self.metrics_label = ttk.Label(
@@ -1110,7 +1157,7 @@ class App:
         # Default to first available camera
         self.camera_combo.current(0)
         self.selected_camera_index = self.cameras[0].index
-        if self.camera_stream is not None:
+        if self.camera_stream is not None and not self._use_scrcpy:
             self.camera_stream.select_camera(self.selected_camera_index)
 
     def _on_camera_selected(self, _event=None) -> None:
@@ -1118,12 +1165,219 @@ class App:
         if sel_idx < 0 or sel_idx >= len(self.cameras):
             return
         cam = self.cameras[sel_idx]
-        if cam.index == self.selected_camera_index:
+        if cam.index == self.selected_camera_index and not self._use_scrcpy:
             return
+        self._use_scrcpy = False
         self.selected_camera_index = cam.index
+        self._sync_scrcpy_ui()
         self.cam_status_var.set(f"Switching to {cam.name}...")
         if self.camera_stream is not None:
             self.camera_stream.select_camera(cam.index)
+
+    def _sync_scrcpy_ui(self) -> None:
+        if self._use_scrcpy:
+            self.scrcpy_btn.configure(text="Stop scrcpy", style="ScrcpyActive.TButton")
+        else:
+            self.scrcpy_btn.configure(text="Pixel (scrcpy)", style="Action.TButton")
+
+    def toggle_scrcpy_camera(self) -> None:
+        if self._use_scrcpy:
+            self._use_scrcpy = False
+            self._sync_scrcpy_ui()
+            if self.camera_stream is not None:
+                self.camera_stream.select_camera(self.selected_camera_index)
+            return
+
+        self._start_scrcpy_camera()
+
+    def _start_scrcpy_camera(self) -> None:
+        exe = find_scrcpy_executable(self.scrcpy_config.scrcpy_path)
+        if exe is None:
+            self.cam_status_var.set("scrcpy not found — click Cfg to choose scrcpy.exe")
+            self.open_scrcpy_config_dialog()
+            return
+
+        if self.scrcpy_config.scrcpy_path != str(exe):
+            self.scrcpy_config = ScrcpyCameraConfig(
+                camera_id=self.scrcpy_config.camera_id,
+                camera_size=self.scrcpy_config.camera_size,
+                camera_fps=self.scrcpy_config.camera_fps,
+                camera_zoom=self.scrcpy_config.camera_zoom,
+                video_bit_rate=self.scrcpy_config.video_bit_rate,
+                scrcpy_path=str(exe),
+                serial=self.scrcpy_config.serial,
+            )
+
+        self._use_scrcpy = True
+        self._sync_scrcpy_ui()
+        self.cam_status_var.set(f"Starting scrcpy ({self.scrcpy_config.summary})...")
+        if self.camera_stream is not None:
+            self.camera_stream.select_scrcpy(self.scrcpy_config)
+
+    def open_scrcpy_config_dialog(self) -> None:
+        dlg = tk.Toplevel(self.window)
+        dlg.title("scrcpy Camera Settings (Pixel 10 Pro)")
+        dlg.configure(bg=BG_BAR)
+        dlg.transient(self.window)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frame = tk.Frame(dlg, bg=BG_BAR, padx=16, pady=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+        frame.grid_columnconfigure(1, weight=1)
+
+        cfg = self.scrcpy_config
+        path_var = tk.StringVar(value=cfg.scrcpy_path or "")
+        cam_id_var = tk.StringVar(value=cfg.camera_id)
+        size_var = tk.StringVar(value=cfg.camera_size)
+        fps_var = tk.StringVar(value=str(cfg.camera_fps))
+        zoom_var = tk.StringVar(value=f"{cfg.camera_zoom:g}")
+        bitrate_var = tk.StringVar(value=cfg.video_bit_rate)
+        serial_var = tk.StringVar(value=cfg.serial or "")
+        err_var = tk.StringVar(value="")
+
+        def browse_scrcpy() -> None:
+            filetypes = (
+                [("scrcpy executable", "scrcpy.exe"), ("All files", "*.*")]
+                if sys.platform == "win32"
+                else [("All files", "*")]
+            )
+            chosen = filedialog.askopenfilename(
+                parent=dlg,
+                title="Select scrcpy executable",
+                filetypes=filetypes,
+            )
+            if chosen:
+                path_var.set(chosen)
+
+        # Row 0: scrcpy binary path
+        tk.Label(frame, text="scrcpy Path:", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)).grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        path_row = tk.Frame(frame, bg=BG_BAR)
+        path_row.grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Entry(path_row, textvariable=path_var, width=36, style="Dim.TEntry").pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6)
+        )
+        ttk.Button(path_row, text="Browse", style="Action.TButton", command=browse_scrcpy).pack(
+            side=tk.LEFT
+        )
+
+        # Row 1: Camera ID
+        tk.Label(
+            frame, text="Camera ID (0=back):", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)
+        ).grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(frame, textvariable=cam_id_var, width=12, style="Dim.TEntry").grid(
+            row=1, column=1, sticky="w", pady=4
+        )
+
+        # Row 2: Camera Size
+        tk.Label(frame, text="Camera Size:", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)).grid(
+            row=2, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        size_combo = ttk.Combobox(
+            frame,
+            textvariable=size_var,
+            values=list(PIXEL_COMMON_CAMERA_SIZES),
+            width=16,
+            style="Cam.TCombobox",
+        )
+        size_combo.grid(row=2, column=1, sticky="w", pady=4)
+
+        # Row 3: Camera FPS
+        tk.Label(frame, text="Camera FPS:", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)).grid(
+            row=3, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        ttk.Entry(frame, textvariable=fps_var, width=12, style="Dim.TEntry").grid(
+            row=3, column=1, sticky="w", pady=4
+        )
+
+        # Row 4: Camera Zoom
+        tk.Label(frame, text="Camera Zoom:", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)).grid(
+            row=4, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        ttk.Entry(frame, textvariable=zoom_var, width=12, style="Dim.TEntry").grid(
+            row=4, column=1, sticky="w", pady=4
+        )
+
+        # Row 5: Bitrate
+        tk.Label(frame, text="Video Bitrate:", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)).grid(
+            row=5, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        ttk.Entry(frame, textvariable=bitrate_var, width=12, style="Dim.TEntry").grid(
+            row=5, column=1, sticky="w", pady=4
+        )
+
+        # Row 6: Optional ADB serial
+        tk.Label(
+            frame, text="ADB Serial (opt):", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)
+        ).grid(row=6, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(frame, textvariable=serial_var, width=24, style="Dim.TEntry").grid(
+            row=6, column=1, sticky="w", pady=4
+        )
+
+        tk.Label(
+            frame,
+            textvariable=err_var,
+            bg=BG_BAR,
+            fg="#fca5a5",
+            font=(FONT_UI, 9),
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 2))
+
+        def apply_settings(start_stream: bool) -> None:
+            try:
+                fps_val = int(fps_var.get().strip())
+                zoom_val = float(zoom_var.get().strip())
+                size_val = size_var.get().strip()
+                cam_id_val = cam_id_var.get().strip() or "0"
+                bitrate_val = bitrate_var.get().strip() or "16M"
+                if fps_val <= 0 or zoom_val <= 0 or "x" not in size_val.lower():
+                    raise ValueError("Enter valid size (WxH), positive FPS, and positive zoom.")
+            except ValueError as exc:
+                err_var.set(str(exc))
+                return
+
+            raw_path = path_var.get().strip() or None
+            resolved = find_scrcpy_executable(raw_path)
+            if start_stream and resolved is None:
+                err_var.set("scrcpy executable not found at the specified path.")
+                return
+
+            self.scrcpy_config = ScrcpyCameraConfig(
+                camera_id=cam_id_val,
+                camera_size=size_val,
+                camera_fps=fps_val,
+                camera_zoom=zoom_val,
+                video_bit_rate=bitrate_val,
+                scrcpy_path=str(resolved) if resolved is not None else raw_path,
+                serial=serial_var.get().strip() or None,
+            )
+            dlg.destroy()
+            if start_stream or self._use_scrcpy:
+                self._start_scrcpy_camera()
+
+        btns = tk.Frame(frame, bg=BG_BAR)
+        btns.grid(row=8, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Cancel", style="Action.TButton", command=dlg.destroy).pack(
+            side=tk.RIGHT, padx=(6, 0)
+        )
+        ttk.Button(
+            btns,
+            text="Save",
+            style="Action.TButton",
+            command=lambda: apply_settings(False),
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(
+            btns,
+            text="Save & Connect",
+            style="ScrcpyActive.TButton",
+            command=lambda: apply_settings(True),
+        ).pack(side=tk.RIGHT)
+
+        dlg.update_idletasks()
+        x = self.window.winfo_rootx() + (self.window.winfo_width() - dlg.winfo_width()) // 2
+        y = self.window.winfo_rooty() + (self.window.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
 
     # ------------------------------------------------------------------
     # Background Initialization
@@ -1143,7 +1397,7 @@ class App:
             initial_idx = (
                 self.selected_camera_index if self.selected_camera_index is not None else 0
             )
-            cam_stream = CameraStream(initial_index=initial_idx)
+            cam_stream = CameraStream(initial_index=None if self._use_scrcpy else initial_idx)
             pipeline = VisionPipeline(
                 cam_stream,
                 model,
@@ -1157,10 +1411,12 @@ class App:
             self.camera_stream = cam_stream
             self.pipeline = pipeline
 
-            # Sync in case user changed camera or perspective while model was compiling
+            # Sync in case user changed camera, scrcpy mode, or perspective while model was compiling
             if self.perspective is not initial_persp:
                 pipeline.set_perspective(self.perspective)
-            if self.selected_camera_index is not None and self.selected_camera_index != initial_idx:
+            if self._use_scrcpy:
+                cam_stream.select_scrcpy(self.scrcpy_config)
+            elif self.selected_camera_index is not None and self.selected_camera_index != initial_idx:
                 cam_stream.select_camera(self.selected_camera_index)
         except Exception as exc:
             self._init_error = str(exc)
@@ -1191,6 +1447,8 @@ class App:
             return
 
         if self.pipeline is not None:
+            if self.camera_stream is not None:
+                self.cam_status_var.set(self.camera_stream.status)
             result = self.pipeline.get_latest_result()
             if result is not None:
                 self._last_result = result
@@ -1200,7 +1458,6 @@ class App:
             elif self.camera_stream is not None:
                 self.device_var.set(self.model.device_label if self.model else "Ready")
                 status = self.camera_stream.status
-                self.cam_status_var.set(status)
                 self.video_label.configure(text=status)
 
         self.window.after(16, self._ui_tick)
@@ -1446,6 +1703,15 @@ def main() -> None:
         default=DEFAULT_PERSPECTIVE_PATH,
         help=f"Arena 4-corner perspective calibration JSON (default {DEFAULT_PERSPECTIVE_PATH})",
     )
+    parser.add_argument(
+        "--scrcpy",
+        help="Path to scrcpy executable (auto-detected if omitted)",
+    )
+    parser.add_argument(
+        "--use-scrcpy",
+        action="store_true",
+        help="Start directly with the scrcpy Android camera stream",
+    )
     args = parser.parse_args()
 
     root = tk.Tk()
@@ -1455,6 +1721,8 @@ def main() -> None:
         initial_trainer_port=args.port,
         trainer_baud=args.baud,
         perspective_path=args.perspective,
+        scrcpy_path=args.scrcpy,
+        start_with_scrcpy=args.use_scrcpy,
     )
     root.mainloop()
 

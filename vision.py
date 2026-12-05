@@ -21,7 +21,9 @@ import numpy as np
 import openvino as ov
 from openvino.preprocess import ColorFormat, PrePostProcessor
 
-from tracker import Det, RobotTracker
+from harness.perspective import ArenaPerspective, CORNER_LABELS
+from scrcpy_stream import ScrcpyCameraConfig, ScrcpyCapture
+from tracker import ARENA_METER_TRACKER_CONFIG, Det, PIXEL_TRACKER_CONFIG, RobotTracker
 
 if TYPE_CHECKING:
     from harness.harness import ActorHarness
@@ -91,6 +93,14 @@ class PoseDet:
     conf: float
     end_x: float
     end_y: float
+    fx: float = 0.0
+    fy: float = 0.0
+    bx: float = 0.0
+    by: float = 0.0
+    in_arena: bool = True
+    arena_x: Optional[float] = None
+    arena_y: Optional[float] = None
+    arena_theta: Optional[float] = None
 
 
 @dataclass
@@ -109,6 +119,8 @@ class FrameResult:
     device_name: str
     camera_status: str
     action: Optional[list[float]] = None
+    perspective: Optional[ArenaPerspective] = None
+    excluded_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -560,7 +572,20 @@ class OpenVINOPoseModel:
             end_x = cx + ARROW_LENGTH_PX * math.cos(theta)
             end_y = cy + ARROW_LENGTH_PX * math.sin(theta)
 
-            poses.append(PoseDet(cx=cx, cy=cy, theta=theta, conf=conf, end_x=end_x, end_y=end_y))
+            poses.append(
+                PoseDet(
+                    cx=cx,
+                    cy=cy,
+                    theta=theta,
+                    conf=conf,
+                    end_x=end_x,
+                    end_y=end_y,
+                    fx=fx,
+                    fy=fy,
+                    bx=bx,
+                    by=by,
+                )
+            )
             dets.append(Det(cx, cy, theta, conf))
 
         return poses, dets, infer_ms
@@ -588,8 +613,8 @@ class CameraStream:
         self._frame_cond = threading.Condition(self._lock)
         self._stop_event = threading.Event()
 
-        self._target_index: Optional[int] = initial_index
-        self._active_index: Optional[int] = None
+        self._target_source: Optional[int | ScrcpyCameraConfig] = initial_index
+        self._active_source: Optional[int | ScrcpyCameraConfig] = None
         self._switch_requested = threading.Event()
         self._switch_requested.set()
         self._generation = 0
@@ -603,12 +628,26 @@ class CameraStream:
         self._thread = threading.Thread(target=self._run, name="CameraStream", daemon=True)
         self._thread.start()
 
-    def select_camera(self, index: int) -> None:
+    def select_camera(self, index: Optional[int]) -> None:
         with self._lock:
-            self._target_index = index
-            self._status = f"Switching to camera {index}..."
+            self._target_source = index
+            self._status = (
+                f"Switching to camera {index}..." if index is not None else "No camera selected"
+            )
             self._generation += 1
         self._switch_requested.set()
+
+    def select_scrcpy(self, config: ScrcpyCameraConfig) -> None:
+        with self._lock:
+            self._target_source = config
+            self._status = f"Starting scrcpy ({config.summary})..."
+            self._generation += 1
+        self._switch_requested.set()
+
+    @property
+    def is_scrcpy_active(self) -> bool:
+        with self._lock:
+            return isinstance(self._target_source, ScrcpyCameraConfig)
 
     @property
     def generation(self) -> int:
@@ -688,7 +727,7 @@ class CameraStream:
         return None
 
     def _run(self) -> None:
-        cap: Optional[cv2.VideoCapture] = None
+        cap: Optional[cv2.VideoCapture | ScrcpyCapture] = None
         fps_times: deque[float] = deque(maxlen=30)
         fail_count = 0
 
@@ -703,23 +742,48 @@ class CameraStream:
                     fail_count = 0
 
                     with self._lock:
-                        target = self._target_index
-                        self._active_index = target
-                        self._status = (
-                            f"Opening camera {target}..."
-                            if target is not None
-                            else "No camera selected"
-                        )
+                        target = self._target_source
+                        self._active_source = target
+                        if isinstance(target, ScrcpyCameraConfig):
+                            self._status = f"Connecting scrcpy ({target.summary})..."
+                        elif target is not None:
+                            self._status = f"Opening camera {target}..."
+                        else:
+                            self._status = "No camera selected"
 
                     if target is not None and not self._stop_event.is_set():
-                        cap = self._open_capture(target)
-                        with self._lock:
-                            if cap is not None:
+                        if isinstance(target, ScrcpyCameraConfig):
+                            scrcpy_cap = ScrcpyCapture(
+                                target,
+                                abort_check=lambda: (
+                                    self._stop_event.is_set() or self._switch_requested.is_set()
+                                ),
+                            )
+                            if scrcpy_cap.isOpened():
+                                cap = scrcpy_cap
                                 w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                                 h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                                self._status = f"Cam {target} ({w}x{h})"
+                                dev = scrcpy_cap.device_label or "scrcpy"
+                                with self._lock:
+                                    self._status = (
+                                        f"scrcpy {dev} ({w}x{h} @ {target.camera_fps}fps, "
+                                        f"{target.camera_zoom:g}x)"
+                                    )
                             else:
-                                self._status = f"Failed to open camera {target}"
+                                err = scrcpy_cap.error_message or "failed to start"
+                                scrcpy_cap.release()
+                                with self._lock:
+                                    if not self._switch_requested.is_set():
+                                        self._status = f"scrcpy error: {err}"
+                        else:
+                            cap = self._open_capture(target)
+                            with self._lock:
+                                if cap is not None:
+                                    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                                    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                                    self._status = f"Cam {target} ({w}x{h})"
+                                else:
+                                    self._status = f"Failed to open camera {target}"
 
                 if cap is None:
                     self._stop_event.wait(0.1)
@@ -728,9 +792,13 @@ class CameraStream:
                 ret, frame = cap.read()
                 if not ret or frame is None:
                     fail_count += 1
-                    if fail_count >= 15:
+                    max_fails = 3 if isinstance(cap, ScrcpyCapture) else 15
+                    if fail_count >= max_fails:
                         with self._lock:
-                            self._status = f"Camera {self._active_index} disconnected"
+                            if isinstance(self._active_source, ScrcpyCameraConfig):
+                                self._status = "scrcpy camera disconnected"
+                            else:
+                                self._status = f"Camera {self._active_source} disconnected"
                         cap.release()
                         cap = None
                     else:
@@ -773,6 +841,7 @@ class VisionPipeline:
         action_callback: Optional[Callable[[int, list[float], dict], None]] = None,
         result_callback: Optional[Callable[[Optional[FrameResult]], None]] = None,
         reset_callback: Optional[Callable[[], None]] = None,
+        perspective: Optional[ArenaPerspective] = None,
     ) -> None:
         self.camera = camera_stream
         self.model = model
@@ -780,7 +849,16 @@ class VisionPipeline:
         self.action_callback = action_callback
         self.result_callback = result_callback
         self.reset_callback = reset_callback
-        self.tracker = RobotTracker()
+
+        if perspective is None and actor_harness is not None:
+            perspective = actor_harness.perspective
+        elif perspective is not None and actor_harness is not None:
+            actor_harness.set_perspective(perspective, reset=False)
+
+        self._lock = threading.Lock()
+        self._perspective: Optional[ArenaPerspective] = perspective
+        self._perspective_gen = 0
+        self.tracker = self._make_tracker(perspective)
 
         aruco_dict, self.allowed_tag_ids = load_custom_aruco_dictionary(tags_path)
         params = cv2.aruco.DetectorParameters()
@@ -790,11 +868,87 @@ class VisionPipeline:
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.aruco_detector = cv2.aruco.ArucoDetector(aruco_dict, params)
 
-        self._lock = threading.Lock()
         self._latest_result: Optional[FrameResult] = None
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, name="VisionPipeline", daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _make_tracker(perspective: Optional[ArenaPerspective]) -> RobotTracker:
+        return RobotTracker(
+            ARENA_METER_TRACKER_CONFIG if perspective is not None else PIXEL_TRACKER_CONFIG
+        )
+
+    @property
+    def perspective(self) -> Optional[ArenaPerspective]:
+        with self._lock:
+            return self._perspective
+
+    def set_perspective(self, perspective: Optional[ArenaPerspective]) -> None:
+        """Update or clear the 4-corner arena perspective mapping cleanly across pipeline & harness."""
+        with self._lock:
+            self._perspective = perspective
+            self._perspective_gen += 1
+        if self.actor_harness is not None:
+            self.actor_harness.set_perspective(perspective, reset=True)
+
+    @staticmethod
+    def _build_outside_mask(persp: ArenaPerspective, w: int, h: int) -> np.ndarray:
+        mask = np.ones((h, w), dtype=np.uint8)
+        poly = np.round(persp.corners).astype(np.int32).reshape((-1, 1, 2))
+        cv2.fillPoly(mask, [poly], 0)
+        return mask.astype(bool)
+
+    @staticmethod
+    def _draw_perspective_overlay(
+        annotated: np.ndarray,
+        persp: ArenaPerspective,
+        outside_mask: Optional[np.ndarray],
+    ) -> None:
+        if outside_mask is not None:
+            annotated[outside_mask] >>= 1
+
+        grid_lines = persp.grid_lines_in_image(subdivisions=4)
+        for idx, (p0, p1) in enumerate(grid_lines):
+            is_center = idx in (2, 3)
+            color = (220, 190, 70) if is_center else (150, 130, 60)
+            cv2.line(
+                annotated,
+                (int(round(p0[0])), int(round(p0[1]))),
+                (int(round(p1[0])), int(round(p1[1]))),
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+
+        poly = np.round(persp.corners).astype(np.int32).reshape((-1, 1, 2))
+        cv2.polylines(annotated, [poly], True, (240, 210, 50), 2, cv2.LINE_AA)
+
+        for idx, label in enumerate(CORNER_LABELS):
+            cx = int(round(float(persp.corners[idx, 0])))
+            cy = int(round(float(persp.corners[idx, 1])))
+            cv2.circle(annotated, (cx, cy), 8, (15, 23, 42), -1, cv2.LINE_AA)
+            cv2.circle(annotated, (cx, cy), 6, (240, 210, 50), -1, cv2.LINE_AA)
+            cv2.putText(
+                annotated,
+                label,
+                (cx + 10, cy - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (15, 23, 42),
+                3,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                annotated,
+                label,
+                (cx + 10, cy - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (250, 230, 90),
+                1,
+                cv2.LINE_AA,
+            )
 
     def get_latest_result(self) -> Optional[FrameResult]:
         with self._lock:
@@ -825,7 +979,11 @@ class VisionPipeline:
     def _run(self) -> None:
         last_frame_id = 0
         last_gen = self.camera.generation
+        with self._lock:
+            last_persp_gen = self._perspective_gen
         proc_times: deque[float] = deque(maxlen=30)
+        cached_mask_key: Optional[tuple[int, int, int]] = None
+        cached_outside_mask: Optional[np.ndarray] = None
 
         while not self._stop_event.is_set():
             item = self.camera.wait_for_frame(last_frame_id, timeout=0.2)
@@ -834,16 +992,27 @@ class VisionPipeline:
 
             frame_id, frame_ts, frame_bgr, cam_fps, gen = item
             last_frame_id = frame_id
-            if gen != last_gen:
-                self.tracker = RobotTracker()
+
+            with self._lock:
+                persp_raw = self._perspective
+                persp_gen = self._perspective_gen
+
+            if gen != last_gen or persp_gen != last_persp_gen:
+                self.tracker = self._make_tracker(persp_raw)
                 if self.actor_harness is not None:
                     self.actor_harness.reset_state()
-                proc_times.clear()
+                if gen != last_gen:
+                    proc_times.clear()
+                cached_mask_key = None
+                cached_outside_mask = None
                 last_gen = gen
+                last_persp_gen = persp_gen
                 if self.reset_callback is not None:
                     self.reset_callback()
 
             t_frame_start = time.perf_counter()
+            h, w = frame_bgr.shape[:2]
+            active_persp = persp_raw.for_frame_size(w, h) if persp_raw is not None else None
 
             # 1. Kick off async iGPU inference
             infer_meta = self.model.start_async(frame_bgr)
@@ -855,26 +1024,87 @@ class VisionPipeline:
             tag_theta = None
             matched_ids: list[int] = []
             matched_corners: list[np.ndarray] = []
+            excluded_tag_corners: list[np.ndarray] = []
+            excluded_count = 0
             if ids is not None and len(corners) > 0:
                 for corner, mid in zip(corners, ids.flatten()):
                     mid_int = int(mid)
-                    if mid_int in self.allowed_tag_ids:
-                        matched_corners.append(corner)
-                        matched_ids.append(mid_int)
+                    if mid_int not in self.allowed_tag_ids:
+                        continue
+                    tx, ty = self._marker_center(corner)
+                    if active_persp is not None and not active_persp.contains_image_point(tx, ty):
+                        excluded_tag_corners.append(corner)
+                        excluded_count += 1
+                        continue
+                    matched_corners.append(corner)
+                    matched_ids.append(mid_int)
                 if matched_corners:
-                    cs = [self._marker_center(c) for c in matched_corners]
-                    tag_xy = (
-                        sum(c[0] for c in cs) / len(cs),
-                        sum(c[1] for c in cs) / len(cs),
-                    )
-                    tag_theta = self._tag_theta(matched_corners)
+                    if active_persp is not None:
+                        tag_x_m, tag_y_m, tag_theta = active_persp.map_tag_corners_to_arena(
+                            matched_corners, TAG_THETA_OFFSET
+                        )
+                        tag_xy = (tag_x_m, tag_y_m)
+                    else:
+                        cs = [self._marker_center(c) for c in matched_corners]
+                        tag_xy = (
+                            sum(c[0] for c in cs) / len(cs),
+                            sum(c[1] for c in cs) / len(cs),
+                        )
+                        tag_theta = self._tag_theta(matched_corners)
 
-            # 3. Collect iGPU pose results
-            poses, dets, infer_ms = self.model.wait_and_parse(infer_meta)
+            # 3. Collect iGPU pose results, exclude outside-arena points, and map to flat 2D plane
+            raw_poses, raw_dets, infer_ms = self.model.wait_and_parse(infer_meta)
+            if active_persp is not None:
+                poses: list[PoseDet] = []
+                tracker_dets: list[Det] = []
+                for p in raw_poses:
+                    if active_persp.contains_image_point(p.cx, p.cy):
+                        ax, ay, atheta = active_persp.map_keypoints_to_arena(
+                            p.fx, p.fy, p.bx, p.by
+                        )
+                        poses.append(
+                            PoseDet(
+                                cx=p.cx,
+                                cy=p.cy,
+                                theta=p.theta,
+                                conf=p.conf,
+                                end_x=p.end_x,
+                                end_y=p.end_y,
+                                fx=p.fx,
+                                fy=p.fy,
+                                bx=p.bx,
+                                by=p.by,
+                                in_arena=True,
+                                arena_x=ax,
+                                arena_y=ay,
+                                arena_theta=atheta,
+                            )
+                        )
+                        tracker_dets.append(Det(ax, ay, atheta, p.conf))
+                    else:
+                        excluded_count += 1
+                        poses.append(
+                            PoseDet(
+                                cx=p.cx,
+                                cy=p.cy,
+                                theta=p.theta,
+                                conf=p.conf,
+                                end_x=p.end_x,
+                                end_y=p.end_y,
+                                fx=p.fx,
+                                fy=p.fy,
+                                bx=p.bx,
+                                by=p.by,
+                                in_arena=False,
+                            )
+                        )
+            else:
+                poses = raw_poses
+                tracker_dets = raw_dets
 
-            # 4. Update Kalman tracker
+            # 4. Update Kalman tracker (only receives in-arena detections when perspective is active)
             state = self.tracker.update(
-                dets,
+                tracker_dets,
                 tag_xy,
                 frame_ts,
                 tag_theta,
@@ -883,7 +1113,6 @@ class VisionPipeline:
 
             # 5. Step actor model immediately (1 processed frame = 1 model update,
             #    before frame copy and OpenCV UI annotations to minimize latency)
-            h, w = frame_bgr.shape[:2]
             action: Optional[list[float]] = None
             if self.actor_harness is not None:
                 action = self.actor_harness.step(frame_id, state, w, h)
@@ -892,20 +1121,38 @@ class VisionPipeline:
 
             # 6. Annotate frame copy in BGR (fast OpenCV drawing)
             annotated = frame_bgr.copy()
+            if active_persp is not None:
+                mask_key = (persp_gen, w, h)
+                if cached_mask_key != mask_key:
+                    cached_outside_mask = self._build_outside_mask(active_persp, w, h)
+                    cached_mask_key = mask_key
+                self._draw_perspective_overlay(annotated, active_persp, cached_outside_mask)
+
             for p in poses:
                 icx, icy = int(p.cx), int(p.cy)
-                cv2.circle(annotated, (icx, icy), 4, (0, 255, 0), -1)
-                cv2.arrowedLine(
-                    annotated,
-                    (icx, icy),
-                    (int(p.end_x), int(p.end_y)),
-                    (0, 0, 255),
-                    2,
-                    tipLength=0.3,
-                )
+                if p.in_arena:
+                    cv2.circle(annotated, (icx, icy), 4, (0, 255, 0), -1)
+                    cv2.arrowedLine(
+                        annotated,
+                        (icx, icy),
+                        (int(p.end_x), int(p.end_y)),
+                        (0, 0, 255),
+                        2,
+                        tipLength=0.3,
+                    )
+                else:
+                    cv2.line(annotated, (icx - 5, icy - 5), (icx + 5, icy + 5), (140, 140, 140), 1)
+                    cv2.line(annotated, (icx - 5, icy + 5), (icx + 5, icy - 5), (140, 140, 140), 1)
 
-            if ids is not None and len(corners) > 0:
-                cv2.aruco.drawDetectedMarkers(annotated, corners, ids)
+            if matched_corners:
+                cv2.aruco.drawDetectedMarkers(
+                    annotated,
+                    matched_corners,
+                    np.asarray(matched_ids, dtype=np.int32).reshape(-1, 1),
+                )
+            for ex_corner in excluded_tag_corners:
+                poly = np.round(np.asarray(ex_corner).reshape(4, 2)).astype(np.int32)
+                cv2.polylines(annotated, [poly], True, (130, 130, 130), 1, cv2.LINE_AA)
 
             now = time.perf_counter()
             total_ms = (now - t_frame_start) * 1000.0
@@ -931,6 +1178,8 @@ class VisionPipeline:
                 device_name=self.model.device_label,
                 camera_status=self.camera.status,
                 action=action,
+                perspective=active_persp,
+                excluded_count=excluded_count,
             )
             with self._lock:
                 self._latest_result = result
