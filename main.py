@@ -8,6 +8,7 @@ import ctypes
 import math
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
@@ -33,13 +34,20 @@ from scrcpy_stream import (
     PIXEL_COMMON_CAMERA_SIZES,
     ScrcpyCameraConfig,
     find_scrcpy_executable,
+    format_resolution,
+    list_scrcpy_camera_sizes,
+    parse_resolution,
 )
 from vision import (
+    CAMERA_HEIGHT,
+    CAMERA_WIDTH,
     CameraInfo,
     CameraStream,
     FrameResult,
     OpenVINOPoseModel,
     VisionPipeline,
+    list_camera_modes,
+    list_camera_resolutions,
     list_cameras,
 )
 
@@ -127,6 +135,11 @@ class App:
 
         self.cameras: list[CameraInfo] = []
         self.selected_camera_index: Optional[int] = None
+        self.selected_usb_resolution: tuple[int, int] = (CAMERA_WIDTH, CAMERA_HEIGHT)
+        self._usb_modes_cache: dict[int, list[tuple[int, int, float]]] = {}
+        self._scrcpy_resolutions_cache: dict[tuple[Optional[str], str], list[tuple[int, int]]] = {}
+        self._scrcpy_size_query_inflight: set[tuple[Optional[str], str]] = set()
+        self._active_resolutions: list[tuple[int, int]] = []
 
         self.camera_stream: Optional[CameraStream] = None
         self.model: Optional[OpenVINOPoseModel] = None
@@ -140,8 +153,10 @@ class App:
         self._sync_perspective_ui()
         self._sync_scrcpy_ui()
 
-        # Populate camera & serial port lists quickly
+        # Populate camera, resolution & serial port lists quickly
         self.refresh_cameras(select_default=True)
+        if self._use_scrcpy:
+            self._refresh_resolution_options()
         self.refresh_serial_ports(select_port=initial_trainer_port)
         if initial_trainer_port:
             self._start_trainer_connect(initial_trainer_port)
@@ -333,7 +348,7 @@ class App:
             top_bar,
             textvariable=self.camera_var,
             state="readonly",
-            width=30,
+            width=26,
             style="Cam.TCombobox",
         )
         self.camera_combo.grid(row=0, column=1, padx=(0, 6), sticky="w")
@@ -342,12 +357,23 @@ class App:
             top_bar,
             text="Refresh",
             style="Action.TButton",
-            command=lambda: self.refresh_cameras(select_default=False),
+            command=lambda: self.refresh_cameras(select_default=False, force_res_query=True),
         )
         self.refresh_btn.grid(row=0, column=2, padx=(0, 8), sticky="w")
 
         cam_extra = ttk.Frame(top_bar, style="Bar.TFrame")
         cam_extra.grid(row=0, column=3, padx=(0, 12), sticky="w")
+
+        ttk.Label(cam_extra, text="Res:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        self.res_var = tk.StringVar(value="--")
+        self.res_combo = ttk.Combobox(
+            cam_extra,
+            textvariable=self.res_var,
+            state="readonly",
+            width=17,
+            style="Cam.TCombobox",
+        )
+        self.res_combo.pack(side=tk.LEFT, padx=(0, 8))
 
         self.scrcpy_btn = ttk.Button(
             cam_extra,
@@ -640,6 +666,7 @@ class App:
         self.window.bind("<Escape>", self._on_escape_key)
         self.window.bind("<space>", self._on_space_disarm_key)
         self.camera_combo.bind("<<ComboboxSelected>>", self._on_camera_selected)
+        self.res_combo.bind("<<ComboboxSelected>>", self._on_resolution_selected)
         self.video_container.bind("<Configure>", self._on_viewport_resize)
         self.canvas.bind("<Configure>", self._on_viewport_resize)
         self.arena_w_entry.bind("<Return>", lambda _e: self.apply_arena_dimensions())
@@ -1136,13 +1163,172 @@ class App:
         # Force redraw at the new fitted dimensions
         self._last_rendered_frame_id = -1
 
-    def refresh_cameras(self, select_default: bool = False) -> None:
+    @staticmethod
+    def _pick_default_resolution(
+        modes: list[tuple[int, int]],
+        preferred: Optional[tuple[int, int]],
+        fps_by_res: Optional[dict[tuple[int, int], float]] = None,
+    ) -> tuple[int, int]:
+        if not modes:
+            return preferred or (CAMERA_WIDTH, CAMERA_HEIGHT)
+        if preferred is not None and preferred in modes:
+            if not fps_by_res or fps_by_res.get(preferred, 0.0) >= 50.0:
+                return preferred
+        # Prefer high-FPS (>=50 fps) modes when available (e.g. 1280x720@60 on Logitech c922)
+        if fps_by_res:
+            fast_modes = [r for r in modes if fps_by_res.get(r, 0.0) >= 50.0]
+            if fast_modes:
+                for candidate in ((1600, 1200), (1280, 720), (1920, 1080), (1280, 960)):
+                    if candidate in fast_modes:
+                        return candidate
+                return fast_modes[0]
+        if preferred is not None and preferred in modes:
+            return preferred
+        for candidate in ((1600, 1200), (1280, 720), (1920, 1080), (1280, 960)):
+            if candidate in modes:
+                return candidate
+        target_area = 1280 * 720
+        return min(modes, key=lambda r: abs(r[0] * r[1] - target_area))
+
+    def _populate_resolution_dropdown(
+        self,
+        modes: list[tuple[int, int]],
+        selected: Optional[tuple[int, int]],
+        fps_by_res: Optional[dict[tuple[int, int], float]] = None,
+    ) -> None:
+        ordered = list(dict.fromkeys(modes))
+        if selected is not None and selected not in ordered:
+            ordered.insert(0, selected)
+            ordered.sort(key=lambda r: (r[0] * r[1], r[0]), reverse=True)
+        self._active_resolutions = ordered
+        if not ordered:
+            self.res_combo["values"] = ["--"]
+            self.res_var.set("--")
+            return
+        labels = []
+        for w, h in ordered:
+            fps = fps_by_res.get((w, h), 0.0) if fps_by_res else 0.0
+            if fps > 0.0:
+                labels.append(f"{w}x{h} ({int(round(fps))}fps)")
+            else:
+                labels.append(format_resolution(w, h))
+        self.res_combo["values"] = labels
+        target_res = selected if selected in ordered else ordered[0]
+        self.res_combo.current(ordered.index(target_res))
+
+    def _query_scrcpy_sizes_async(self, serial: Optional[str], camera_id: str) -> None:
+        key = (serial, camera_id)
+        if key in self._scrcpy_size_query_inflight:
+            return
+        self._scrcpy_size_query_inflight.add(key)
+        scrcpy_path = self.scrcpy_config.scrcpy_path
+
+        def _worker() -> None:
+            found = list_scrcpy_camera_sizes(scrcpy_path, serial=serial)
+
+            def _apply() -> None:
+                self._scrcpy_size_query_inflight.discard(key)
+                if found:
+                    for cid, sizes in found.items():
+                        if sizes:
+                            self._scrcpy_resolutions_cache[(serial, cid)] = sizes
+                if (
+                    self._closing
+                    or not self._use_scrcpy
+                    or self.scrcpy_config.serial != serial
+                    or self.scrcpy_config.camera_id != camera_id
+                ):
+                    return
+                modes = self._scrcpy_resolutions_cache.get(key)
+                if modes:
+                    cur = parse_resolution(self.scrcpy_config.camera_size)
+                    self._populate_resolution_dropdown(modes, cur)
+
+            if not self._closing:
+                try:
+                    self.window.after(0, _apply)
+                except tk.TclError:
+                    pass
+
+        threading.Thread(target=_worker, name="ScrcpySizeQuery", daemon=True).start()
+
+    def _refresh_resolution_options(self, *, force_query: bool = False) -> None:
+        if self._use_scrcpy:
+            key = (self.scrcpy_config.serial, self.scrcpy_config.camera_id)
+            if force_query:
+                self._scrcpy_resolutions_cache.pop(key, None)
+            cached = self._scrcpy_resolutions_cache.get(key)
+            cur = parse_resolution(self.scrcpy_config.camera_size)
+            if cached:
+                self._populate_resolution_dropdown(cached, cur)
+            else:
+                fallback = [
+                    r for r in (parse_resolution(s) for s in PIXEL_COMMON_CAMERA_SIZES) if r is not None
+                ]
+                self._populate_resolution_dropdown(fallback, cur)
+                self._query_scrcpy_sizes_async(self.scrcpy_config.serial, self.scrcpy_config.camera_id)
+            return
+
+        if self.selected_camera_index is None:
+            self._populate_resolution_dropdown([], None)
+            return
+
+        cam_idx = self.selected_camera_index
+        if force_query:
+            self._usb_modes_cache.pop(cam_idx, None)
+        mode_triples = self._usb_modes_cache.get(cam_idx)
+        if mode_triples is None:
+            mode_triples = list_camera_modes(cam_idx)
+            self._usb_modes_cache[cam_idx] = mode_triples
+        modes = [(w, h) for w, h, _ in mode_triples]
+        fps_by_res = {(w, h): fps for w, h, fps in mode_triples if fps > 0.0}
+        chosen = self._pick_default_resolution(modes, self.selected_usb_resolution, fps_by_res)
+        self.selected_usb_resolution = chosen
+        self._populate_resolution_dropdown(modes, chosen, fps_by_res)
+
+    def _on_resolution_selected(self, _event=None) -> None:
+        parsed = parse_resolution(self.res_var.get())
+        if parsed is None:
+            return
+        w, h = parsed
+        if self._use_scrcpy:
+            new_size = format_resolution(w, h)
+            if new_size == self.scrcpy_config.camera_size:
+                return
+            self.scrcpy_config = ScrcpyCameraConfig(
+                camera_id=self.scrcpy_config.camera_id,
+                camera_size=new_size,
+                camera_fps=self.scrcpy_config.camera_fps,
+                camera_zoom=self.scrcpy_config.camera_zoom,
+                video_bit_rate=self.scrcpy_config.video_bit_rate,
+                scrcpy_path=self.scrcpy_config.scrcpy_path,
+                serial=self.scrcpy_config.serial,
+            )
+            self.cam_status_var.set(f"Restarting scrcpy ({self.scrcpy_config.summary})...")
+            if self.camera_stream is not None:
+                self.camera_stream.select_scrcpy(self.scrcpy_config)
+            return
+
+        if self.selected_camera_index is None:
+            return
+        if (w, h) == self.selected_usb_resolution:
+            return
+        self.selected_usb_resolution = (w, h)
+        self.cam_status_var.set(f"Setting camera {self.selected_camera_index} to {w}x{h}...")
+        if self.camera_stream is not None:
+            self.camera_stream.select_camera(self.selected_camera_index, resolution=(w, h))
+
+    def refresh_cameras(self, select_default: bool = False, *, force_res_query: bool = False) -> None:
+        if force_res_query:
+            self._usb_modes_cache.clear()
+            self._scrcpy_resolutions_cache.clear()
         self.cameras = list_cameras()
         labels = [c.label for c in self.cameras]
         if not labels:
             self.camera_combo["values"] = ["No cameras detected"]
             self.camera_var.set("No cameras detected")
             self.selected_camera_index = None
+            self._refresh_resolution_options(force_query=force_res_query)
             return
 
         self.camera_combo["values"] = labels
@@ -1152,13 +1338,18 @@ class App:
             for i, cam in enumerate(self.cameras):
                 if cam.index == self.selected_camera_index:
                     self.camera_combo.current(i)
+                    self._refresh_resolution_options(force_query=force_res_query)
                     return
 
         # Default to first available camera
         self.camera_combo.current(0)
         self.selected_camera_index = self.cameras[0].index
+        if not self._use_scrcpy:
+            self._refresh_resolution_options(force_query=force_res_query)
         if self.camera_stream is not None and not self._use_scrcpy:
-            self.camera_stream.select_camera(self.selected_camera_index)
+            self.camera_stream.select_camera(
+                self.selected_camera_index, resolution=self.selected_usb_resolution
+            )
 
     def _on_camera_selected(self, _event=None) -> None:
         sel_idx = self.camera_combo.current()
@@ -1170,9 +1361,11 @@ class App:
         self._use_scrcpy = False
         self.selected_camera_index = cam.index
         self._sync_scrcpy_ui()
-        self.cam_status_var.set(f"Switching to {cam.name}...")
+        self._refresh_resolution_options()
+        w, h = self.selected_usb_resolution
+        self.cam_status_var.set(f"Switching to {cam.name} ({w}x{h})...")
         if self.camera_stream is not None:
-            self.camera_stream.select_camera(cam.index)
+            self.camera_stream.select_camera(cam.index, resolution=self.selected_usb_resolution)
 
     def _sync_scrcpy_ui(self) -> None:
         if self._use_scrcpy:
@@ -1184,8 +1377,11 @@ class App:
         if self._use_scrcpy:
             self._use_scrcpy = False
             self._sync_scrcpy_ui()
+            self._refresh_resolution_options()
             if self.camera_stream is not None:
-                self.camera_stream.select_camera(self.selected_camera_index)
+                self.camera_stream.select_camera(
+                    self.selected_camera_index, resolution=self.selected_usb_resolution
+                )
             return
 
         self._start_scrcpy_camera()
@@ -1210,6 +1406,7 @@ class App:
 
         self._use_scrcpy = True
         self._sync_scrcpy_ui()
+        self._refresh_resolution_options()
         self.cam_status_var.set(f"Starting scrcpy ({self.scrcpy_config.summary})...")
         if self.camera_stream is not None:
             self.camera_stream.select_scrcpy(self.scrcpy_config)
@@ -1275,10 +1472,16 @@ class App:
         tk.Label(frame, text="Camera Size:", bg=BG_BAR, fg=FG_PRIMARY, font=(FONT_UI, 9)).grid(
             row=2, column=0, sticky="w", padx=(0, 8), pady=4
         )
+        cached_sizes = self._scrcpy_resolutions_cache.get((cfg.serial, cfg.camera_id))
+        dlg_size_values = (
+            [format_resolution(w, h) for w, h in cached_sizes]
+            if cached_sizes
+            else list(PIXEL_COMMON_CAMERA_SIZES)
+        )
         size_combo = ttk.Combobox(
             frame,
             textvariable=size_var,
-            values=list(PIXEL_COMMON_CAMERA_SIZES),
+            values=dlg_size_values,
             width=16,
             style="Cam.TCombobox",
         )
@@ -1355,6 +1558,8 @@ class App:
             dlg.destroy()
             if start_stream or self._use_scrcpy:
                 self._start_scrcpy_camera()
+            else:
+                self._refresh_resolution_options()
 
         btns = tk.Frame(frame, bg=BG_BAR)
         btns.grid(row=8, column=0, columnspan=2, sticky="e", pady=(10, 0))
@@ -1397,7 +1602,12 @@ class App:
             initial_idx = (
                 self.selected_camera_index if self.selected_camera_index is not None else 0
             )
-            cam_stream = CameraStream(initial_index=None if self._use_scrcpy else initial_idx)
+            init_w, init_h = self.selected_usb_resolution
+            cam_stream = CameraStream(
+                initial_index=None if self._use_scrcpy else initial_idx,
+                width=init_w,
+                height=init_h,
+            )
             pipeline = VisionPipeline(
                 cam_stream,
                 model,
@@ -1411,13 +1621,18 @@ class App:
             self.camera_stream = cam_stream
             self.pipeline = pipeline
 
-            # Sync in case user changed camera, scrcpy mode, or perspective while model was compiling
+            # Sync in case user changed camera, resolution, scrcpy mode, or perspective while compiling
             if self.perspective is not initial_persp:
                 pipeline.set_perspective(self.perspective)
             if self._use_scrcpy:
                 cam_stream.select_scrcpy(self.scrcpy_config)
-            elif self.selected_camera_index is not None and self.selected_camera_index != initial_idx:
-                cam_stream.select_camera(self.selected_camera_index)
+            elif self.selected_camera_index is not None and (
+                self.selected_camera_index != initial_idx
+                or self.selected_usb_resolution != (init_w, init_h)
+            ):
+                cam_stream.select_camera(
+                    self.selected_camera_index, resolution=self.selected_usb_resolution
+                )
         except Exception as exc:
             self._init_error = str(exc)
 
@@ -1434,6 +1649,7 @@ class App:
     def _ui_tick(self) -> None:
         if self._closing:
             return
+        t0 = time.perf_counter()
 
         self._sync_trainer_ui()
 
@@ -1446,6 +1662,7 @@ class App:
             )
             return
 
+        rendered = False
         if self.pipeline is not None:
             if self.camera_stream is not None:
                 self.cam_status_var.set(self.camera_stream.status)
@@ -1455,12 +1672,16 @@ class App:
                 if result.frame_id != self._last_rendered_frame_id:
                     self._last_rendered_frame_id = result.frame_id
                     self._render_result(result)
+                    rendered = True
             elif self.camera_stream is not None:
                 self.device_var.set(self.model.device_label if self.model else "Ready")
                 status = self.camera_stream.status
                 self.video_label.configure(text=status)
 
-        self.window.after(16, self._ui_tick)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # Pace dynamically so Windows' 15.6 ms timer doesn't quantize render+16ms down to ~30 FPS.
+        delay_ms = max(1, int(10.0 - elapsed_ms)) if rendered else 8
+        self.window.after(delay_ms, self._ui_tick)
 
     def _render_result(self, res: FrameResult) -> None:
         # 1. Update top bar & telemetry

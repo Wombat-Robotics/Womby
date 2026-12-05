@@ -14,8 +14,10 @@ import ctypes
 import itertools
 import os
 import re
+import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,12 +33,14 @@ import numpy as np
 BASE_DIR = Path(__file__).resolve().parent
 
 DEFAULT_SCRCPY_CAMERA_ID = "0"
-DEFAULT_SCRCPY_CAMERA_SIZE = "1600x1200"
+DEFAULT_SCRCPY_CAMERA_SIZE = "800x600"
 DEFAULT_SCRCPY_CAMERA_FPS = 60
 DEFAULT_SCRCPY_CAMERA_ZOOM = 0.5
 DEFAULT_SCRCPY_BITRATE = "16M"
+LOW_LATENCY_CODEC_OPTIONS = "max-bframes:int=0,priority:int=0,latency:int=0,i-frame-interval:int=1"
 
 PIXEL_COMMON_CAMERA_SIZES: tuple[str, ...] = (
+    "800x600",
     "1600x1200",
     "1920x1440",
     "1440x1080",
@@ -74,6 +78,7 @@ class ScrcpyCameraConfig:
                 f"--camera-fps={int(self.camera_fps)}",
                 f"--camera-zoom={self.camera_zoom:g}",
                 f"--video-bit-rate={self.video_bit_rate}",
+                f"--video-codec-options={LOW_LATENCY_CODEC_OPTIONS}",
                 "--no-window",
                 "--no-audio",
                 f"--record={record_target}",
@@ -88,6 +93,92 @@ class ScrcpyCameraConfig:
             f"cam {self.camera_id} ({self.camera_size}@{self.camera_fps}fps, "
             f"{self.camera_zoom:g}x)"
         )
+
+
+def parse_resolution(text: str) -> Optional[tuple[int, int]]:
+    """Parse a 'WxH' (or 'WxH (60fps)') resolution string into (width, height), or None if invalid."""
+    m = re.match(r"^\s*(\d+)\s*[xX×]\s*(\d+)(?:\s*\([^)]*\))?\s*$", text or "")
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    if w <= 0 or h <= 0:
+        return None
+    return w, h
+
+
+def format_resolution(width: int, height: int) -> str:
+    return f"{int(width)}x{int(height)}"
+
+
+def parse_scrcpy_camera_sizes_output(
+    output: str,
+    *,
+    min_width: int = 320,
+    min_height: int = 240,
+) -> dict[str, list[tuple[int, int]]]:
+    """Parse stdout/stderr from `scrcpy --video-source=camera --list-camera-sizes`."""
+    by_cam: dict[str, set[tuple[int, int]]] = {}
+    current_cam: Optional[str] = None
+    in_high_speed = False
+
+    for line in output.splitlines():
+        cam_match = re.search(r"--camera-id=(\S+)", line)
+        if cam_match:
+            current_cam = cam_match.group(1)
+            by_cam.setdefault(current_cam, set())
+            in_high_speed = False
+            continue
+        if current_cam is None:
+            continue
+        if "high speed" in line.lower():
+            in_high_speed = True
+            continue
+        if in_high_speed:
+            continue
+        size_match = re.match(r"^\s*-\s*(\d+)x(\d+)\b", line)
+        if size_match:
+            w, h = int(size_match.group(1)), int(size_match.group(2))
+            if w >= min_width and h >= min_height:
+                by_cam[current_cam].add((w, h))
+
+    return {
+        cam_id: sorted(sizes, key=lambda r: (r[0] * r[1], r[0]), reverse=True)
+        for cam_id, sizes in by_cam.items()
+    }
+
+
+def list_scrcpy_camera_sizes(
+    scrcpy_path: Optional[str | Path] = None,
+    *,
+    serial: Optional[str] = None,
+    timeout_s: float = 8.0,
+) -> dict[str, list[tuple[int, int]]]:
+    """Query supported camera sizes per camera ID from a connected Android device via scrcpy."""
+    exe = find_scrcpy_executable(scrcpy_path)
+    if exe is None:
+        return {}
+
+    cmd = [str(exe)]
+    if serial:
+        cmd.append(f"--serial={serial}")
+    cmd.extend(["--video-source=camera", "--list-camera-sizes"])
+
+    run_kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout_s,
+        "cwd": str(exe.parent),
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+    try:
+        res = subprocess.run(cmd, **run_kwargs)
+    except Exception:
+        return {}
+
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+    return parse_scrcpy_camera_sizes_output(combined)
 
 
 def _version_sort_key(path: Path) -> tuple:
@@ -231,11 +322,664 @@ if sys.platform == "win32":
     _WAIT_TIMEOUT = 0x00000102
 
 
-class ScrcpyCapture:
+def _parse_bitrate_bps(text: str, default_bps: int = 16_000_000) -> int:
+    s = (text or "").strip().upper()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KM]?)", s)
+    if not m:
+        return default_bps
+    val = float(m.group(1))
+    unit = m.group(2)
+    mult = 1_000_000 if unit == "M" else (1_000 if unit == "K" else 1)
+    return max(500_000, int(round(val * mult)))
+
+
+_SCRCPY_VERSION_CACHE: dict[str, str] = {}
+
+
+def _detect_scrcpy_version(scrcpy_exe: Path) -> Optional[str]:
+    key = str(scrcpy_exe)
+    cached = _SCRCPY_VERSION_CACHE.get(key)
+    if cached:
+        return cached
+    run_kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "timeout": 4.0,
+        "cwd": str(scrcpy_exe.parent),
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        res = subprocess.run([str(scrcpy_exe), "--version"], **run_kwargs)
+    except Exception:
+        return None
+    m = re.search(r"scrcpy\s+(\d+\.\d+(?:\.\d+)?)", f"{res.stdout or ''}\n{res.stderr or ''}")
+    if not m:
+        return None
+    _SCRCPY_VERSION_CACHE[key] = m.group(1)
+    return m.group(1)
+
+
+def _find_adb_executable(scrcpy_dir: Path) -> Optional[Path]:
+    exe_name = "adb.exe" if sys.platform == "win32" else "adb"
+    local_adb = scrcpy_dir / exe_name
+    if local_adb.is_file():
+        return local_adb
+    env_adb = os.environ.get("ADB")
+    if env_adb and Path(env_adb).is_file():
+        return Path(env_adb)
+    hit = shutil.which(exe_name) or shutil.which("adb")
+    return Path(hit) if hit else None
+
+
+def _find_scrcpy_server(scrcpy_dir: Path) -> Optional[Path]:
+    env_srv = os.environ.get("SCRCPY_SERVER_PATH")
+    if env_srv and Path(env_srv).is_file():
+        return Path(env_srv)
+    for candidate in (
+        scrcpy_dir / "scrcpy-server",
+        scrcpy_dir / "scrcpy-server.jar",
+        scrcpy_dir.parent / "share" / "scrcpy" / "scrcpy-server",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class _AVPacket(ctypes.Structure):
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("pts", ctypes.c_int64),
+        ("dts", ctypes.c_int64),
+        ("data", ctypes.POINTER(ctypes.c_uint8)),
+        ("size", ctypes.c_int),
+    ]
+
+
+class _AVFrame(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.POINTER(ctypes.c_uint8) * 8),
+        ("linesize", ctypes.c_int * 8),
+        ("extended_data", ctypes.c_void_p),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("nb_samples", ctypes.c_int),
+        ("format", ctypes.c_int),
+    ]
+
+
+class _LibAVDecoder:
+    """Thin zero-queue H.264 decoder backed by scrcpy's bundled libavcodec + libavutil."""
+
+    _DLL_CACHE: dict[str, tuple[ctypes.CDLL, ctypes.CDLL]] = {}
+
+    def __init__(self, scrcpy_dir: Path) -> None:
+        self._avcodec, self._avutil = self._load_libs(scrcpy_dir)
+        self._ctx: Optional[int] = None
+        self._pkt = None
+        self._frame = None
+        self._i420_buf: Optional[np.ndarray] = None
+        self._nv12_buf: Optional[np.ndarray] = None
+
+        codec = self._avcodec.avcodec_find_decoder_by_name(b"h264")
+        if not codec:
+            raise RuntimeError("h264 decoder unavailable in libavcodec")
+        ctx = self._avcodec.avcodec_alloc_context3(codec)
+        if not ctx:
+            raise RuntimeError("avcodec_alloc_context3 failed")
+
+        # Zero frame-level buffering: slice threading + low_delay + single thread
+        self._avutil.av_opt_set(ctx, b"flags", b"low_delay", 0)
+        self._avutil.av_opt_set(ctx, b"flags2", b"fast", 0)
+        self._avutil.av_opt_set(ctx, b"thread_type", b"slice", 0)
+        self._avutil.av_opt_set_int(ctx, b"threads", 1, 0)
+
+        rc = self._avcodec.avcodec_open2(ctx, codec, None)
+        if rc != 0:
+            ctx_p = ctypes.c_void_p(ctx)
+            self._avcodec.avcodec_free_context(ctypes.byref(ctx_p))
+            raise RuntimeError(f"avcodec_open2 failed ({rc})")
+
+        self._ctx = int(ctx)
+        self._pkt = self._avcodec.av_packet_alloc()
+        self._frame = self._avutil.av_frame_alloc()
+
+    @classmethod
+    def _load_libs(cls, scrcpy_dir: Path) -> tuple[ctypes.CDLL, ctypes.CDLL]:
+        key = str(scrcpy_dir)
+        cached = cls._DLL_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+        if sys.platform == "win32":
+            avutil_hits = sorted(scrcpy_dir.glob("avutil-*.dll"), reverse=True)
+            avcodec_hits = sorted(scrcpy_dir.glob("avcodec-*.dll"), reverse=True)
+            if not avutil_hits or not avcodec_hits:
+                raise FileNotFoundError("Bundled avcodec/avutil DLLs not found in scrcpy directory")
+            if hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(str(scrcpy_dir))
+            avutil = ctypes.CDLL(str(avutil_hits[0]))
+            avcodec = ctypes.CDLL(str(avcodec_hits[0]))
+        else:
+            from ctypes.util import find_library
+
+            avutil_name = find_library("avutil")
+            avcodec_name = find_library("avcodec")
+            if not avutil_name or not avcodec_name:
+                raise FileNotFoundError("System libavcodec/libavutil not found")
+            avutil = ctypes.CDLL(avutil_name)
+            avcodec = ctypes.CDLL(avcodec_name)
+
+        avcodec.avcodec_find_decoder_by_name.argtypes = [ctypes.c_char_p]
+        avcodec.avcodec_find_decoder_by_name.restype = ctypes.c_void_p
+        avcodec.avcodec_alloc_context3.argtypes = [ctypes.c_void_p]
+        avcodec.avcodec_alloc_context3.restype = ctypes.c_void_p
+        avcodec.avcodec_open2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        avcodec.avcodec_open2.restype = ctypes.c_int
+        avcodec.avcodec_send_packet.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        avcodec.avcodec_send_packet.restype = ctypes.c_int
+        avcodec.avcodec_receive_frame.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        avcodec.avcodec_receive_frame.restype = ctypes.c_int
+        avcodec.avcodec_free_context.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        avcodec.av_packet_alloc.restype = ctypes.POINTER(_AVPacket)
+        avcodec.av_packet_free.argtypes = [ctypes.POINTER(ctypes.POINTER(_AVPacket))]
+        avcodec.av_new_packet.argtypes = [ctypes.POINTER(_AVPacket), ctypes.c_int]
+        avcodec.av_new_packet.restype = ctypes.c_int
+        avcodec.av_packet_unref.argtypes = [ctypes.POINTER(_AVPacket)]
+
+        avutil.av_frame_alloc.restype = ctypes.POINTER(_AVFrame)
+        avutil.av_frame_free.argtypes = [ctypes.POINTER(ctypes.POINTER(_AVFrame))]
+        avutil.av_frame_unref.argtypes = [ctypes.POINTER(_AVFrame)]
+        avutil.av_opt_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        avutil.av_opt_set.restype = ctypes.c_int
+        avutil.av_opt_set_int.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_int64,
+            ctypes.c_int,
+        ]
+        avutil.av_opt_set_int.restype = ctypes.c_int
+
+        cls._DLL_CACHE[key] = (avcodec, avutil)
+        return avcodec, avutil
+
+    def decode_packet(self, payload: bytes, *, convert_bgr: bool = True) -> Optional[np.ndarray]:
+        """Decode one Annex-B H.264 packet immediately; optionally skip YUV->BGR if draining backlog."""
+        if not self._ctx or not self._pkt or not self._frame:
+            return None
+        if self._avcodec.av_new_packet(self._pkt, len(payload)) != 0:
+            return None
+        ctypes.memmove(self._pkt.contents.data, payload, len(payload))
+        rc = self._avcodec.avcodec_send_packet(self._ctx, self._pkt)
+        self._avcodec.av_packet_unref(self._pkt)
+        if rc != 0:
+            return None
+
+        rc = self._avcodec.avcodec_receive_frame(self._ctx, self._frame)
+        if rc != 0:
+            return None
+
+        try:
+            if not convert_bgr:
+                return None
+            return self._frame_to_bgr()
+        finally:
+            self._avutil.av_frame_unref(self._frame)
+
+    def _frame_to_bgr(self) -> Optional[np.ndarray]:
+        fr = self._frame.contents
+        fw, fh, fmt = int(fr.width), int(fr.height), int(fr.format)
+        if fw <= 0 or fh <= 0 or (fw % 2) != 0 or (fh % 2) != 0:
+            return None
+        ls0 = int(fr.linesize[0])
+        ls1 = int(fr.linesize[1])
+        if ls0 < fw or ls1 <= 0:
+            return None
+
+        # AV_PIX_FMT_YUV420P (0) or AV_PIX_FMT_YUVJ420P (12)
+        if fmt in (0, 12):
+            ls2 = int(fr.linesize[2])
+            if ls2 < fw // 2:
+                return None
+            if self._i420_buf is None or self._i420_buf.shape != (fh * 3 // 2, fw):
+                self._i420_buf = np.empty((fh * 3 // 2, fw), dtype=np.uint8)
+            buf = self._i420_buf
+            buf[:fh, :] = np.ctypeslib.as_array(fr.data[0], shape=(fh, ls0))[:, :fw]
+            u_h = fh // 2
+            u_w = fw // 2
+            buf[fh : fh + fh // 4, :] = np.ctypeslib.as_array(fr.data[1], shape=(u_h, ls1))[
+                :, :u_w
+            ].reshape(fh // 4, fw)
+            buf[fh + fh // 4 :, :] = np.ctypeslib.as_array(fr.data[2], shape=(u_h, ls2))[
+                :, :u_w
+            ].reshape(fh // 4, fw)
+            return cv2.cvtColor(buf, cv2.COLOR_YUV2BGR_I420)
+
+        # AV_PIX_FMT_NV12 (23)
+        if fmt == 23:
+            if self._nv12_buf is None or self._nv12_buf.shape != (fh * 3 // 2, fw):
+                self._nv12_buf = np.empty((fh * 3 // 2, fw), dtype=np.uint8)
+            buf = self._nv12_buf
+            buf[:fh, :] = np.ctypeslib.as_array(fr.data[0], shape=(fh, ls0))[:, :fw]
+            buf[fh:, :] = np.ctypeslib.as_array(fr.data[1], shape=(fh // 2, ls1))[:, :fw]
+            return cv2.cvtColor(buf, cv2.COLOR_YUV2BGR_NV12)
+
+        return None
+
+    def close(self) -> None:
+        if self._pkt is not None:
+            self._avcodec.av_packet_free(ctypes.byref(self._pkt))
+            self._pkt = None
+        if self._frame is not None:
+            self._avutil.av_frame_free(ctypes.byref(self._frame))
+            self._frame = None
+        if self._ctx:
+            ctx_p = ctypes.c_void_p(self._ctx)
+            self._avcodec.avcodec_free_context(ctypes.byref(ctx_p))
+            self._ctx = None
+        self._i420_buf = None
+        self._nv12_buf = None
+
+
+class _DirectScrcpyCapture:
     """
-    OpenCV-compatible VideoCapture backed by a headless `scrcpy --video-source=camera`
-    subprocess streaming MKV through a Named Pipe (Windows) or FIFO (POSIX) into a
-    low-latency localhost TCP socket consumed by `cv2.VideoCapture(..., CAP_FFMPEG)`.
+    Ultra-low-latency direct `scrcpy-server` raw H.264 capture:
+      Android Camera2 -> Hardware H.264 (0 B-frames, latency=0, priority=0)
+      -> ADB forward TCP (TCP_NODELAY)
+      -> Bundled libavcodec (low_delay, slice threads, 0 buffered frames)
+      -> OpenCV SIMD YUV->BGR (~6 ms total PC decode latency, live-tail socket drain).
+    """
+
+    def __init__(
+        self,
+        config: ScrcpyCameraConfig,
+        *,
+        connect_timeout_s: float = 8.0,
+        abort_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.config = config
+        self._abort_check = abort_check
+        self._closed = False
+        self._lock = threading.Lock()
+
+        self.error_message: str = ""
+        self.device_label: str = ""
+        self.fallback_eligible: bool = False
+
+        self._frame_w: int = 0
+        self._frame_h: int = 0
+        self._first_frame: Optional[np.ndarray] = None
+        self._first_frame_consumed = False
+        self._config_pkt: bytes = b""
+
+        self._adb_exe: Optional[Path] = None
+        self._tcp_port: Optional[int] = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._sock: Optional[socket.socket] = None
+        self._decoder: Optional[_LibAVDecoder] = None
+        self._log_thread: Optional[threading.Thread] = None
+        self._log_lines: list[str] = []
+
+        self._opened = self._start(connect_timeout_s)
+        if not self._opened:
+            self.release()
+
+    def _should_abort(self) -> bool:
+        return self._closed or (self._abort_check is not None and bool(self._abort_check()))
+
+    def _adb_base_cmd(self) -> list[str]:
+        assert self._adb_exe is not None
+        cmd = [str(self._adb_exe)]
+        if self.config.serial:
+            cmd.extend(["-s", self.config.serial])
+        return cmd
+
+    def _run_adb(self, args: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
+        kwargs: dict = {
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        return subprocess.run(self._adb_base_cmd() + args, **kwargs)
+
+    def _start(self, timeout_s: float) -> bool:
+        scrcpy_exe = find_scrcpy_executable(self.config.scrcpy_path)
+        if scrcpy_exe is None:
+            self.error_message = "scrcpy executable not found"
+            return False
+        scrcpy_dir = scrcpy_exe.parent
+
+        adb_exe = _find_adb_executable(scrcpy_dir)
+        server_bin = _find_scrcpy_server(scrcpy_dir)
+        version = _detect_scrcpy_version(scrcpy_exe)
+        if adb_exe is None or server_bin is None or version is None:
+            self.fallback_eligible = True
+            self.error_message = "Direct scrcpy-server assets unavailable"
+            return False
+        self._adb_exe = adb_exe
+
+        try:
+            self._decoder = _LibAVDecoder(scrcpy_dir)
+        except Exception as exc:
+            self.fallback_eligible = True
+            self.error_message = f"Direct libavcodec init unavailable: {exc}"
+            return False
+
+        # Push scrcpy-server to device
+        try:
+            push_res = self._run_adb(
+                ["push", str(server_bin), "/data/local/tmp/scrcpy-server.jar"], timeout=6.0
+            )
+        except Exception as exc:
+            self.error_message = f"ADB push failed: {exc}"
+            return False
+        if push_res.returncode != 0:
+            err = (push_res.stderr or push_res.stdout or "No ADB device found").strip()
+            self.error_message = err.splitlines()[-1] if err else "No ADB device found"
+            return False
+
+        # Reserve ephemeral local TCP port for ADB forward tunnel
+        tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tmp_sock.bind(("127.0.0.1", 0))
+        port = tmp_sock.getsockname()[1]
+        tmp_sock.close()
+
+        scid = f"{((os.getpid() << 8) ^ next(_PIPE_COUNTER)) & 0x7FFFFFFF:08x}"
+        sock_name = f"scrcpy_{scid}"
+        fwd_res = self._run_adb(["forward", f"tcp:{port}", f"localabstract:{sock_name}"])
+        if fwd_res.returncode != 0:
+            self.error_message = (fwd_res.stderr or "ADB forward failed").strip()
+            return False
+        self._tcp_port = port
+
+        bitrate_bps = _parse_bitrate_bps(self.config.video_bit_rate)
+        server_args = (
+            f"CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server "
+            f"{version} scid={scid} log_level=info video_source=camera "
+            f"camera_id={self.config.camera_id} camera_size={self.config.camera_size} "
+            f"camera_fps={int(self.config.camera_fps)} camera_zoom={self.config.camera_zoom:g} "
+            f"video_bit_rate={bitrate_bps} video_codec_options={LOW_LATENCY_CODEC_OPTIONS} "
+            f"audio=false control=false tunnel_forward=true send_device_meta=true "
+            f"send_frame_meta=true send_dummy_byte=true cleanup=true"
+        )
+        popen_kwargs: dict = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "cwd": str(scrcpy_dir),
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        try:
+            self._proc = subprocess.Popen(self._adb_base_cmd() + ["shell", server_args], **popen_kwargs)
+        except OSError as exc:
+            self.error_message = f"Failed to launch adb shell scrcpy-server: {exc}"
+            return False
+
+        self._log_thread = threading.Thread(
+            target=self._read_logs, name="ScrcpyDirectLogs", daemon=True
+        )
+        self._log_thread.start()
+
+        # Connect TCP socket to forwarded scrcpy-server socket (retry until server binds)
+        deadline = time.perf_counter() + timeout_s
+        connected_sock: Optional[socket.socket] = None
+        while time.perf_counter() < deadline:
+            if self._should_abort():
+                self.error_message = "Cancelled"
+                return False
+            if self._proc.poll() is not None:
+                self.error_message = self._extract_log_error() or "scrcpy-server exited"
+                return False
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
+                s.settimeout(0.4)
+                s.connect(("127.0.0.1", port))
+                # scrcpy-server writes 1 dummy byte once accepted; EOF means server wasn't listening yet
+                dummy = self._recv_exact(s, 1)
+                if dummy:
+                    connected_sock = s
+                    break
+            except Exception:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+            time.sleep(0.025)
+
+        if connected_sock is None:
+            self.error_message = self._extract_log_error() or "Timed out connecting to scrcpy-server"
+            return False
+
+        connected_sock.settimeout(2.5)
+        self._sock = connected_sock
+
+        try:
+            dev_raw = self._recv_exact(connected_sock, 64)
+            self.device_label = (
+                self.device_label
+                or dev_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+            )
+            # Video codec metadata header:
+            # scrcpy 5.x: codec_id(4B) + flags(4B, bit 31 set) + width(4B) + height(4B) = 16B
+            # scrcpy 2.x/3.x: codec_id(4B) + width(4B) + height(4B) = 12B
+            hdr12 = self._recv_exact(connected_sock, 12)
+            codec_id, word1, word2 = struct.unpack(">4sII", hdr12)
+            if codec_id != b"h264":
+                self.fallback_eligible = True
+                self.error_message = f"Unsupported direct codec {codec_id!r}"
+                return False
+            if word1 & 0x80000000:
+                (h_hdr,) = struct.unpack(">I", self._recv_exact(connected_sock, 4))
+                w_hdr = word2
+            else:
+                w_hdr, h_hdr = word1, word2
+        except Exception as exc:
+            self.error_message = self._extract_log_error() or f"Stream handshake failed: {exc}"
+            return False
+
+        # Decode the very first live frame to verify ABI & geometry cleanly
+        for _ in range(12):
+            if self._should_abort():
+                self.error_message = "Cancelled"
+                return False
+            ok, frame = self._read_next_frame(drain_backlog=False)
+            if ok and frame is not None:
+                fh, fw = frame.shape[:2]
+                if (w_hdr > 0 and fw != w_hdr) or (h_hdr > 0 and fh != h_hdr):
+                    self.fallback_eligible = True
+                    self.error_message = f"Decoded size {fw}x{fh} != header {w_hdr}x{h_hdr}"
+                    return False
+                self._frame_w, self._frame_h = fw, fh
+                self._first_frame = frame
+                self._first_frame_consumed = False
+                return True
+            if self._proc.poll() is not None:
+                break
+
+        self.error_message = self._extract_log_error() or "No video frames received from scrcpy-server"
+        return False
+
+    def _read_logs(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            for raw in iter(proc.stdout.readline, b""):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                with self._lock:
+                    self._log_lines.append(line)
+                    if len(self._log_lines) > 60:
+                        self._log_lines.pop(0)
+                    if "Device:" in line:
+                        self.device_label = line.split("Device:", 1)[1].strip()
+        except Exception:
+            pass
+
+    def _extract_log_error(self) -> str:
+        time.sleep(0.04)
+        with self._lock:
+            lines = list(self._log_lines)
+        for line in reversed(lines):
+            if "ERROR:" in line:
+                return line.split("ERROR:", 1)[1].strip()
+        for line in reversed(lines):
+            if "WARN:" in line:
+                return line.split("WARN:", 1)[1].strip()
+        return lines[-1] if lines else ""
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> bytes:
+        buf = bytearray(n)
+        mv = memoryview(buf)
+        got = 0
+        while got < n:
+            chunk = sock.recv_into(mv[got:])
+            if chunk == 0:
+                raise EOFError("scrcpy socket closed")
+            got += chunk
+        return bytes(buf)
+
+    @staticmethod
+    def _is_config_packet(pts_flags: int, payload: bytes) -> bool:
+        has_flag = bool(pts_flags & ((1 << 63) | (1 << 62)))
+        if not has_flag or len(payload) >= 1024:
+            return False
+        return (
+            payload.startswith(b"\x00\x00\x00\x01\x67")
+            or payload.startswith(b"\x00\x00\x00\x01\x27")
+            or payload.startswith(b"\x00\x00\x01\x67")
+            or payload.startswith(b"\x00\x00\x00\x01\x68")
+        )
+
+    def _has_queued_socket_data(self) -> bool:
+        sock = self._sock
+        if sock is None:
+            return False
+        try:
+            r, _, _ = select.select([sock], [], [], 0.0)
+            return bool(r)
+        except Exception:
+            return False
+
+    def _read_next_frame(self, *, drain_backlog: bool = True) -> tuple[bool, Optional[np.ndarray]]:
+        sock = self._sock
+        dec = self._decoder
+        if sock is None or dec is None or self._closed:
+            return False, None
+
+        try:
+            # Read packets until we decode the newest frame at the live tail of the TCP socket.
+            skipped = 0
+            while not self._closed:
+                hdr = self._recv_exact(sock, 12)
+                pts_flags, pkt_size = struct.unpack(">QI", hdr)
+                if pkt_size == 0 or pkt_size > 16 * 1024 * 1024:
+                    return False, None
+                payload = self._recv_exact(sock, pkt_size)
+
+                if self._is_config_packet(pts_flags, payload):
+                    self._config_pkt = payload
+                    continue
+
+                if self._config_pkt:
+                    data = self._config_pkt + payload
+                    self._config_pkt = b""
+                else:
+                    data = payload
+
+                # If another packet is already queued in the socket, decode H.264 reference state
+                # without spending CPU on YUV->BGR for the stale intermediate frame.
+                more_queued = drain_backlog and skipped < 8 and self._has_queued_socket_data()
+                bgr = dec.decode_packet(data, convert_bgr=not more_queued)
+                if more_queued:
+                    skipped += 1
+                    continue
+                if bgr is not None:
+                    self._frame_h, self._frame_w = bgr.shape[:2]
+                    return True, bgr
+        except (OSError, EOFError):
+            return False, None
+        return False, None
+
+    def isOpened(self) -> bool:
+        return self._opened and not self._closed and self._sock is not None
+
+    def read(self) -> tuple[bool, Optional[np.ndarray]]:
+        if not self.isOpened():
+            return False, None
+        if not self._first_frame_consumed and self._first_frame is not None:
+            self._first_frame_consumed = True
+            frame = self._first_frame
+            self._first_frame = None
+            return True, frame
+        return self._read_next_frame(drain_backlog=True)
+
+    def get(self, prop_id: int) -> float:
+        if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
+            return float(self._frame_w)
+        if prop_id == cv2.CAP_PROP_FRAME_HEIGHT:
+            return float(self._frame_h)
+        if prop_id == cv2.CAP_PROP_FPS:
+            return float(self.config.camera_fps)
+        return 0.0
+
+    def release(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._opened = False
+
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.2)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.8)
+                    except Exception:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+
+        if self._tcp_port is not None and self._adb_exe is not None:
+            port = self._tcp_port
+            self._tcp_port = None
+            try:
+                self._run_adb(["forward", "--remove", f"tcp:{port}"], timeout=2.0)
+            except Exception:
+                pass
+
+        if self._decoder is not None:
+            self._decoder.close()
+            self._decoder = None
+
+
+class _PipeScrcpyCapture:
+    """
+    Fallback OpenCV-compatible VideoCapture backed by headless `scrcpy --video-source=camera`
+    streaming MKV through a Named Pipe (Windows) or FIFO (POSIX) into OpenCV FFmpeg.
     """
 
     def __init__(
@@ -300,7 +1044,7 @@ class ScrcpyCapture:
                 _PIPE_TYPE_BYTE | _PIPE_WAIT,
                 1,
                 0,
-                262144,
+                32768,
                 0,
                 None,
             )
@@ -370,7 +1114,8 @@ class ScrcpyCapture:
             return False
 
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-            "fflags;nobuffer|flags;low_delay|probesize;32768|analyzeduration;0|rw_timeout;4000000"
+            "fflags;nobuffer|flags;low_delay|threads;1|thread_type;slice|"
+            "probesize;8192|analyzeduration;0|max_delay;0|rw_timeout;4000000"
         )
         cap = cv2.VideoCapture(f"tcp://127.0.0.1:{tcp_port}", cv2.CAP_FFMPEG)
         if not cap.isOpened():
@@ -723,3 +1468,62 @@ class ScrcpyCapture:
         if self._fifo_dir is not None:
             shutil.rmtree(self._fifo_dir, ignore_errors=True)
             self._fifo_dir = None
+
+
+class ScrcpyCapture:
+    """
+    OpenCV-compatible VideoCapture for Android cameras via scrcpy.
+
+    Uses direct raw H.264 `scrcpy-server` + bundled `libavcodec` zero-queue decoding
+    for minimum possible glass-to-frame latency, falling back to the MKV Named Pipe
+    bridge automatically if direct libavcodec assets are unavailable.
+    """
+
+    def __init__(
+        self,
+        config: ScrcpyCameraConfig,
+        *,
+        connect_timeout_s: float = 10.0,
+        abort_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.config = config
+        self._impl: _DirectScrcpyCapture | _PipeScrcpyCapture
+
+        direct = _DirectScrcpyCapture(
+            config,
+            connect_timeout_s=min(connect_timeout_s, 8.0),
+            abort_check=abort_check,
+        )
+        if direct.isOpened() or not direct.fallback_eligible:
+            self._impl = direct
+        else:
+            direct.release()
+            self._impl = _PipeScrcpyCapture(
+                config,
+                connect_timeout_s=connect_timeout_s,
+                abort_check=abort_check,
+            )
+
+    @property
+    def error_message(self) -> str:
+        return self._impl.error_message
+
+    @property
+    def device_label(self) -> str:
+        return self._impl.device_label
+
+    @property
+    def mode_name(self) -> str:
+        return "direct" if isinstance(self._impl, _DirectScrcpyCapture) else "pipe"
+
+    def isOpened(self) -> bool:
+        return self._impl.isOpened()
+
+    def read(self) -> tuple[bool, Optional[np.ndarray]]:
+        return self._impl.read()
+
+    def get(self, prop_id: int) -> float:
+        return self._impl.get(prop_id)
+
+    def release(self) -> None:
+        self._impl.release()
